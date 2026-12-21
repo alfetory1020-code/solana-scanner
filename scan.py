@@ -189,6 +189,9 @@ def main():
             or (buys + sells) < MIN_TXNS_H1
             or ratio < MIN_BUY_RATIO_H1
             or chg1 > MAX_PRICE_CHANGE_H1_PCT
+                        or chg1 < 0
+            or (vol1 / (buys + sells)) < 15
+
             or (mc > 0 and liq / mc < MIN_LIQ_TO_MC_RATIO)
         ):
             continue
