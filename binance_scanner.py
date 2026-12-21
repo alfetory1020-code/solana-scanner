@@ -19,7 +19,8 @@ STABLE_EXCLUDE = {
     "WBTCUSDT", "BUSDUSDT", "PAXGUSDT",
 }
 
-SPOT_BASE = "https://api.binance.com"
+SPOT_BASE = "https://data-api.binance.vision"
+
 FUTURES_BASE = "https://fapi.binance.com"
 FNG_URL = "https://api.alternative.me/fng/?limit=1"
 
