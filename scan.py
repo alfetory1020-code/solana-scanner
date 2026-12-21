@@ -6,20 +6,35 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 IS_MANUAL = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
 
-# فلاتر DexScreener (السوق والسيولة)
-MIN_LIQUIDITY_USD = 50_000
-MIN_VOLUME_H24_USD = 100_000
-MIN_MARKET_CAP_USD = 150_000
-MAX_MARKET_CAP_USD = 50_000_000
-MIN_PAIR_AGE_HOURS = 24
-MIN_TXNS_H1 = 40
-MIN_BUY_RATIO_H1 = 1.05
-MAX_PRICE_CHANGE_H1_PCT = 120.0
-MIN_LIQ_TO_MC_RATIO = 0.05
+# =========================================================
+# 1) فلاتر السوق والسيولة (DexScreener) — للتتبع الورقي المبكر
+# =========================================================
+MIN_LIQUIDITY_USD = 25_000        # حد أدنى للسيولة ($)
+MIN_VOLUME_H24_USD = 50_000       # حد أدنى للحجم اليومي ($)
+MIN_MARKET_CAP_USD = 80_000       # حد أدنى للقيمة السوقية ($)
+MAX_MARKET_CAP_USD = 2_000_000    # حد أقصى للقيمة السوقية ($)
+MIN_PAIR_AGE_HOURS = 2            # لا يقل عن ساعتين (يتجنب ثواني الإطلاق)
+MAX_PAIR_AGE_HOURS = 72           # لا يزيد عن 3 أيام (يستبعد العملات القديمة)
+MIN_TXNS_H1 = 25                  # نشاط فعلي في آخر ساعة
+MIN_BUY_RATIO_H1 = 1.05           # الشراء أعلى من البيع قليلاً
+MAX_PRICE_CHANGE_H1_PCT = 100.0   # تجنّب القفزات الجنونية المتأخرة
+MIN_LIQ_TO_MC_RATIO = 0.08        # السيولة ≥ 8% من القيمة السوقية
 
-# فلاتر RugCheck (أمان العقد)
-MAX_RUGCHECK_SCORE = 35   # كلما كان أقل كان أنظف (من 0 إلى 100)
-BLOCK_ON_DANGER = True    # استبعاد أي عملة فيها تحذير خطر (danger)
+# =========================================================
+# 2) فلاتر أمان العقد الصارمة (RugCheck)
+# =========================================================
+MAX_RUGCHECK_SCORE = 25           # صارم جداً (من 0 إلى 100؛ الأقل أفضل)
+MIN_LP_LOCKED_PCT = 90.0          # نسبة قفل/حرق السيولة لا تقل عن 90%
+BLOCK_ON_DANGER = True            # رفض أي تحذير خطير (danger)
+BLOCKED_KEYWORDS = (
+    "mint authority",
+    "freeze authority",
+    "lp unlocked",
+    "low amount of lp",
+    "single holder",
+    "high ownership",
+    "mutable metadata",
+)
 
 SOURCES = [
     "https://api.dexscreener.com/token-profiles/latest/v1",
@@ -28,7 +43,7 @@ SOURCES = [
 ]
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "SolanaScanner/2.0"})
+SESSION.headers.update({"User-Agent": "SolanaScanner/3.0"})
 
 
 def send_telegram(text: str) -> None:
@@ -55,48 +70,53 @@ def to_float(v, default=0.0):
         return default
 
 
-def check_rugcheck(mint: str):
-    """فحص العقد عبر RugCheck API المجانية (للقراءة فقط)."""
+def check_rugcheck_strict(mint: str):
+    """فحص صارم للعقد وقفل السيولة عبر RugCheck API (للقراءة فقط)."""
     url = f"https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary"
     try:
         r = SESSION.get(url, timeout=15)
         r.raise_for_status()
         data = r.json()
         if not isinstance(data, dict):
-            return False, None
+            return False, "no_data"
     except Exception as e:
         print("RugCheck error:", mint, e)
-        return False, None
+        return False, "api_error"
 
     risks = data.get("risks") or []
     score_norm = data.get("score_normalised")
     score_raw = data.get("score")
     score = to_float(score_norm if score_norm is not None else score_raw, 999.0)
 
-    has_danger = False
+    if score_norm is not None and score > MAX_RUGCHECK_SCORE:
+        return False, "high_score"
+
     warnings = []
     for item in risks:
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or "").strip()
         level = str(item.get("level") or "").strip().lower()
-        if level == "danger":
-            has_danger = True
-        if name and level in ("danger", "warn"):
-            warnings.append(f"{name} ({level})")
+        name_l = name.lower()
 
-    if BLOCK_ON_DANGER and has_danger:
-        return False, {"score": score, "warnings": warnings, "blocked": True}
-    if score_norm is not None and score > MAX_RUGCHECK_SCORE:
-        return False, {"score": score, "warnings": warnings, "blocked": True}
+        if BLOCK_ON_DANGER and level == "danger":
+            return False, "danger_flag"
+        if level in ("danger", "warn") and any(k in name_l for k in BLOCKED_KEYWORDS):
+            return False, "contract_or_lp_flag"
+        if name and level == "warn":
+            warnings.append(name)
 
     lp_locked = data.get("lpLockedPct")
-    lp_text = f"{to_float(lp_locked):.1f}%" if lp_locked is not None else "راجع التقرير"
+    if lp_locked is None:
+        return False, "lp_unknown"
+    lp_val = to_float(lp_locked, 0.0)
+    if lp_val < MIN_LP_LOCKED_PCT:
+        return False, "lp_not_locked"
 
     return True, {
         "score": score,
+        "lp_locked": lp_val,
         "warnings": warnings[:3],
-        "lp_locked": lp_text,
         "is_norm": score_norm is not None,
     }
 
@@ -165,6 +185,7 @@ def main():
             or mc < MIN_MARKET_CAP_USD
             or mc > MAX_MARKET_CAP_USD
             or age_h < MIN_PAIR_AGE_HOURS
+            or age_h > MAX_PAIR_AGE_HOURS
             or (buys + sells) < MIN_TXNS_H1
             or ratio < MIN_BUY_RATIO_H1
             or chg1 > MAX_PRICE_CHANGE_H1_PCT
@@ -188,30 +209,30 @@ def main():
             "buys": buys,
             "sells": sells,
             "ratio": ratio,
-            "age_d": age_h / 24,
+            "age_h": age_h,
             "url": str(p.get("url") or f"https://dexscreener.com/solana/{addr}"),
         })
 
     passed = []
     rejected_rug = 0
     for info in candidates:
-        ok, rug = check_rugcheck(info["addr"])
+        ok, res = check_rugcheck_strict(info["addr"])
         time.sleep(0.5)
         if not ok:
             rejected_rug += 1
             continue
-        info["rug"] = rug
+        info["rug"] = res
         passed.append(info)
 
     for info in passed[:10]:
         liq_pct = (info["liq"] / info["mc"] * 100) if info["mc"] > 0 else 0
         rug = info["rug"]
         score_label = f"{rug['score']:.0f}/100" if rug["is_norm"] else f"{rug['score']:.0f}"
-        warn_text = "، ".join(rug["warnings"]) if rug["warnings"] else "لا توجد تحذيرات خطيرة"
+        warn_text = "، ".join(rug["warnings"]) if rug["warnings"] else "لا توجد تحذيرات"
         rug_url = f"https://rugcheck.xyz/tokens/{info['addr']}"
 
         msg = (
-            f"🛡️ <b>تنبيه مراقبة + فحص أمان — Solana</b>\n"
+            f"🛡️ <b>مرشّح مراقبة صارم (ورقي) — Solana</b>\n"
             f"العملة: <b>{info['name']} (${info['symbol']})</b> | <code>{info['dex']}</code>\n"
             f"💵 السعر: <code>${info['price']}</code>\n"
             f"💧 السيولة: <b>${info['liq']:,.0f}</b> ({liq_pct:.1f}% من السوقية)\n"
@@ -219,25 +240,25 @@ def main():
             f"🔄 الحجم (24س): <b>${info['vol24']:,.0f}</b> | (1س): <b>${info['vol1']:,.0f}</b>\n"
             f"📈 التغير: ساعة <b>{info['chg1']:+.1f}%</b> | يوم <b>{info['chg24']:+.1f}%</b>\n"
             f"🛒 صفقات آخر ساعة: شراء <b>{info['buys']}</b> / بيع <b>{info['sells']}</b> ({info['ratio']:.2f}x)\n"
-            f"📅 عمر الزوج: <b>{info['age_d']:.1f} يوم</b>\n\n"
-            f"🔐 <b>فحص RugCheck:</b>\n"
+            f"⏱️ عمر الزوج: <b>{info['age_h']:.1f} ساعة</b>\n\n"
+            f"🔐 <b>فحص الأمان الصارم (RugCheck):</b>\n"
             f"• درجة المخاطرة: <b>{score_label}</b>\n"
-            f"• السيولة المقفلة: <b>{rug['lp_locked']}</b>\n"
-            f"• الملاحظات: {warn_text}\n\n"
+            f"• السيولة المقفلة: <b>{rug['lp_locked']:.1f}%</b> ✅\n"
+            f"• ملاحظات: {warn_text}\n\n"
             f"📋 العقد:\n<code>{info['addr']}</code>\n"
             f"🔗 <a href=\"{info['url']}\">DexScreener</a> | <a href=\"{rug_url}\">تقرير RugCheck</a>\n"
-            f"⚠️ <i>فرز آلي فقط وليس توصية شراء.</i>"
+            f"⚠️ <i>للتتبع الورقي فقط — وليست توصية شراء.</i>"
         )
         send_telegram(msg)
         time.sleep(1)
 
     if IS_MANUAL:
         send_telegram(
-            f"✅ <b>النسخة المطوّرة (مع فحص RugCheck) تعمل بنجاح!</b>\n"
+            f"✅ <b>النسخة الصارمة v3 تعمل بنجاح!</b>\n"
             f"• عملات Solana المفحوصة: <b>{len(addrs)}</b>\n"
-            f"• اجتازت DexScreener: <b>{len(candidates)}</b>\n"
-            f"• استُبعدت بسبب مخاطر العقد/الفحص: <b>{rejected_rug}</b>\n"
-            f"• تنبيهات مرسلة: <b>{len(passed)}</b>"
+            f"• اجتازت شروط DexScreener المبكرة: <b>{len(candidates)}</b>\n"
+            f"• رُفضت بصرامة (عقد/قفل سيولة/مخاطرة): <b>{rejected_rug}</b>\n"
+            f"• تنبيهات أُرسلت: <b>{len(passed)}</b>"
         )
 
 
