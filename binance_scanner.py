@@ -1,4 +1,4 @@
-```python
+
 #!/usr/bin/env python3
 """
 مراقب Binance الفني v3 — للقراءة والمراقبة الورقية فقط:
