@@ -71,3 +71,4 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
 
 if __name__ == "__main__":
     run_scanner()
+os.getenv("TEST_TELEGRAM") == "1"
