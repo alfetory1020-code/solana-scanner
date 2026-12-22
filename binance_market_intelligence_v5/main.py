@@ -33,6 +33,8 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
 
     sent_count = 0
     saved_count = 0
+    spot_hits = 0
+    fut_hits = 0
 
     for symbol in symbols:
         if symbol == "BTCUSDT":
@@ -40,6 +42,11 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
 
         spot_signal = evaluate_spot_opportunity(symbol, btc_bullish=btc_bullish)
         futures_signal = evaluate_futures_opportunity(symbol, timeframe="1h")
+        if spot_signal:
+            spot_hits += 1
+        if futures_signal:
+            fut_hits += 1
+
         signals = [s for s in (spot_signal, futures_signal) if s]
         if not signals:
             continue
@@ -70,7 +77,11 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
                 if send_telegram_message(msg):
                     sent_count += 1
 
-    print(f"BTC bullish: {btc_bullish} | Saved signals: {saved_count} | Alerts sent: {sent_count}")
+    print(
+        f"BTC bullish: {btc_bullish} | Pairs: {len(symbols)} | "
+        f"Spot hits: {spot_hits} | Futures hits: {fut_hits} | "
+        f"Saved signals: {saved_count} | Alerts sent: {sent_count}"
+    )
 
 
 if __name__ == "__main__":
