@@ -1,7 +1,7 @@
+import os
 import sys
 from pathlib import Path
 
-# ضمان عمل الاستيراد سواء شُغّل الملف من الجذر أو من داخل مجلد v5
 BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
