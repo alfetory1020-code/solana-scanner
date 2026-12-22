@@ -1,5 +1,5 @@
 import requests
-from data.data_validation import drop_enclosed_candle
+from data.data_validation import drop_unclosed_candle
 
 TIMEOUT = 15
 BASE_URLS = (
@@ -58,7 +58,7 @@ def get_closed_klines(symbol: str, interval: str = "1h", limit: int = 250) -> li
     if not isinstance(raw, list):
         return []
 
-    closed = drop_enclosed_candle(raw, close_time_index=6)
+    closed = drop_unclosed_candle(raw, close_time_index=6)
     candles = []
     for row in closed:
         if len(row) < 7:
