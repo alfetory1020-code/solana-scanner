@@ -12,11 +12,11 @@ from database.storage import Storage
 from indicators.basic import ema
 from notifications.telegram import format_signal_message, send_telegram_message
 from strategies.spot_engine import evaluate_spot_opportunity
-
 from strategies.futures_engine import evaluate_futures_opportunity
 
+
 def is_btc_bullish() -> bool:
-    """يتحقق من اتجاه BTC على 4h كفلتر عام للسوق."""
+    """فلتر عام للسوق أعلى 4 BTC يتحقق من اتجاه."""
     candles = get_closed_klines("BTCUSDT", interval=TF_TREND, limit=120)
     if len(candles) < 60:
         return True
@@ -38,38 +38,40 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
         if symbol == "BTCUSDT":
             continue
 
-        signal = evaluate_spot_opportunity(symbol, btc_bullish=btc_bullish)
-        if not signal:
+        spot_signal = evaluate_spot_opportunity(symbol, btc_bullish=btc_bullish)
+        futures_signal = evaluate_futures_opportunity(symbol, timeframe="1h")
+        signals = [s for s in (spot_signal, futures_signal) if s]
+        if not signals:
             continue
 
-        signal_id = storage.save_signal(
-            symbol=signal["symbol"],
-            market_type=signal["market_type"],
-            direction=signal["direction"],
-            timeframe=signal["timeframe"],
-            candle_close_time=signal["candle_close_time"],
-            score=signal["score"],
-            entry_price=signal["entry_price"],
-            stop_loss=signal["stop_loss"],
-            tp1=signal["tp1"],
-            tp2=signal["tp2"],
-            rr_tp1=signal["rr_tp1"],
-            reasons=signal["reasons"],
-            status=signal["status"],
-        )
+        for sig in signals:
+            signal_id = storage.save_signal(
+                symbol=sig["symbol"],
+                market_type=sig["market_type"],
+                direction=sig["direction"],
+                timeframe=sig["timeframe"],
+                candle_close_time=sig["candle_close_time"],
+                score=sig["score"],
+                entry_price=sig["entry_price"],
+                stop_loss=sig["stop_loss"],
+                tp1=sig["tp1"],
+                tp2=sig["tp2"],
+                rr_tp1=sig["rr_tp1"],
+                reasons=sig["reasons"],
+                status=sig["status"],
+            )
 
-        if signal_id is None:
-            continue
+            if signal_id is None:
+                continue
 
-        saved_count += 1
-        if sent_count < max_alerts and storage.mark_alert_sent(signal_id, signal["status"]):
-            msg = format_signal_message(signal)
-            if send_telegram_message(msg):
-                sent_count += 1
+            saved_count += 1
+            if sent_count < max_alerts and storage.mark_alert_sent(signal_id, sig["status"]):
+                msg = format_signal_message(sig)
+                if send_telegram_message(msg):
+                    sent_count += 1
 
     print(f"BTC bullish: {btc_bullish} | Saved signals: {saved_count} | Alerts sent: {sent_count}")
 
 
 if __name__ == "__main__":
     run_scanner()
-
