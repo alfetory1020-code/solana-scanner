@@ -2,7 +2,8 @@ name: Binance Market Intelligence v5
 
 on:
   schedule:
-    - cron: "15 * * * *"
+        - cron: "15 * * * *"
+  
   workflow_dispatch:
 
 permissions:
@@ -25,9 +26,9 @@ jobs:
 
       - name: Run v5 scanner
         env:
-        TEST_TELEGRAM: "1"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TEST_TELEGRAM: "1"
         run: python binance_market_intelligence_v5/main.py
 
       - name: Commit SQLite state
