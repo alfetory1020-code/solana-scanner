@@ -597,7 +597,8 @@ def scan_new_setup(pair: dict[str, Any]) -> dict[str, Any] | None:
             reason = f"تشبّع بيعي (RSI {rsi14:.1f}) + {reversal_candle} قرب دعم قوي"
         else:
             alert_kind = "WATCH"
-            reason = f"RSI < 30 ({rsi14:.1f}) + السعر قريب من دعم {fmt_price(support)}"
+            reason = f"RSI أقل من 30 ({rsi14:.1f}) + السعر قريب من دعم {fmt_price(support)}"
+
     elif reversal_candle and near_support and rsi14 <= 38.0:
         alert_kind = "REVERSAL"
         reason = f"{reversal_candle} قرب دعم {fmt_price(support)} مع RSI منخفض ({rsi14:.1f})"
