@@ -13,6 +13,7 @@ from indicators.basic import ema
 from notifications.telegram import format_signal_message, send_telegram_message
 from strategies.spot_engine import evaluate_spot_opportunity
 
+from strategies.futures_engine import evaluate_futures_opportunity
 
 def is_btc_bullish() -> bool:
     """يتحقق من اتجاه BTC على 4h كفلتر عام للسوق."""
