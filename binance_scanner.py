@@ -1,18 +1,21 @@
 
 #!/usr/bin/env python3
 """
-مراقب Binance الفني v3 — للقراءة والمراقبة الورقية فقط:
-- أسعار وشموع ومؤشرات (RSI / EMA / ATR / دعم ومقاومة) من data-api.binance.vision
-- مستويات ورقية مقترحة للمتابعة (Spot/Long و Futures Short)
-- بيانات الفيوتشر (Funding Rate + Open Interest بالدولار) من OKX كخيار أول ثم Bybit كبديل
-- فلتر تلقائي لمنع العملات المستقرة (~$1.00)
-- لا يطلب مفاتيح API، لا يتصل بمحفظة، ولا ينفّذ أي صفقات.
+مراقب Binance العام v4 — نظام مراقبة شامل للسوق (للمتابعة الورقية والتعليمية فقط)
+- لا يطلب مفتاح Binance API، لا يتصل بمحفظة، ولا ينفّذ أي صفقات.
+- يراقب أعلى عملات USDT سيولة على فريم 4h مع فلتر عام لحالة البيتكوين (BTCUSDT).
+- يحسب محاكاة تعليمية لرافعة 20x معزولة (سعر التصفية التقريبي مع هامش صيانة تقريبي 0.5%).
+- يحفظ حالة الصفقات الورقية في scanner_state.json لمنع التكرار (Anti-Spam) وإرسال تنبيهات لحظية عند تغيّر الحالة فقط.
+- يجلب بيانات الفيوتشر (Funding + OI) من OKX ثم Bybit كبديل.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -25,14 +28,20 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 IS_MANUAL = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
 
 # =============================================================================
-# 2) إعدادات الفحص والمؤشرات
+# 2) إعدادات الفحص والمؤشرات والفلترة
 # =============================================================================
 TIMEFRAME = "4h"
-MIN_QUOTE_VOL_24H = 10_000_000
-MAX_COINS_TO_SCAN = 40
-VOL_SPIKE_MULTIPLIER = 1.6
-FUNDING_WARN_PCT = 0.08  # تحذير عند تمويل ≥ ±0.08%
-MAX_ALERTS_PER_RUN = 6
+MIN_QUOTE_VOL_24H = 15_000_000   # الحد الأدنى للسيولة اليومية ($)
+MAX_COINS_TO_SCAN = 50           # عدد العملات المفحوصة في كل دورة
+MAX_NEW_ALERTS_PER_RUN = 4       # حد أقصى للتنبيهات الجديدة لتجنب الإغراق
+RSI_OVERSOLD_THRESHOLD = 30.0    # شرط RSI < 30 للفرص الجديدة
+NEAR_SUPPORT_PCT = 0.04          # ضمن 4% من أقرب دعم (آخر 20 شمعة)
+LEVERAGE = 20                    # محاكاة رافعة 20x معزولة (تعليمي فقط)
+MAINTENANCE_MARGIN_RATE = 0.005  # هامش صيانة تقريبي 0.5% (يختلف حسب العملة وحجم المركز)
+LIQ_WARN_RATIO = 0.90            # تنبيه عند الوصول إلى 90% من المسافة نحو التصفية
+FUNDING_WARN_PCT = 0.08          # تحذير عند تمويل ≥ ±0.08%
+
+STATE_FILE = Path(os.getenv("SCANNER_STATE_FILE", "scanner_state.json"))
 
 STABLE_EXCLUDE = {
     "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT", "DAIUSDT",
@@ -47,13 +56,16 @@ BYBIT_BASE = "https://api.bybit.com"
 FNG_URL = "https://api.alternative.me/fng/?limit=1"
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "BinancePaperScanner/3.0"})
+SESSION.headers.update({"User-Agent": "BinancePaperScanner/4.0"})
 
 
+# =============================================================================
+# 3) أدوات مساعدة والتواصل مع Telegram
+# =============================================================================
 def send_telegram(text: str) -> None:
     if not TOKEN or not CHAT_ID:
         print(text)
-        print("-" * 40)
+        print("-" * 50)
         return
     r = SESSION.post(
         f"https://api.telegram.org/bot{TOKEN}/sendMessage",
@@ -95,6 +107,32 @@ def fmt_usd_compact(v: float) -> str:
     return f"${v:,.0f}"
 
 
+def pct_diff(target: float, entry: float) -> str:
+    if entry <= 0:
+        return "0.0%"
+    return f"{((target - entry) / entry) * 100:+.1f}%"
+
+
+def load_state() -> dict[str, Any]:
+    if not STATE_FILE.exists():
+        return {"active": {}, "last_run": None}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("active"), dict):
+            return data
+    except Exception:
+        pass
+    return {"active": {}, "last_run": None}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    state["last_run"] = datetime.now(timezone.utc).isoformat()
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# =============================================================================
+# 4) جلب بيانات السوق العامة والفيوتشر
+# =============================================================================
 def get_fear_and_greed() -> tuple[str, str]:
     try:
         r = SESSION.get(FNG_URL, timeout=10)
@@ -103,36 +141,6 @@ def get_fear_and_greed() -> tuple[str, str]:
         return str(item.get("value", "?")), str(item.get("value_classification", "Unknown"))
     except Exception:
         return "?", "غير متاح"
-
-
-def get_top_usdt_pairs() -> list[dict[str, Any]]:
-    r = SESSION.get(f"{SPOT_BASE}/api/v3/ticker/24hr", timeout=20)
-    r.raise_for_status()
-    data = r.json()
-    filtered = []
-    for item in data:
-        sym = str(item.get("symbol") or "")
-        if not sym.endswith("USDT") or sym in STABLE_EXCLUDE:
-            continue
-        if any(tag in sym for tag in ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")):
-            continue
-        price = to_float(item.get("lastPrice"))
-        high24 = to_float(item.get("highPrice"))
-        low24 = to_float(item.get("lowPrice"))
-        # فلتر إضافي لتجاهل أي عملة مستقرة حول $1.00
-        if 0.98 <= price <= 1.02 and price > 0 and ((high24 - low24) / price) < 0.008:
-            continue
-        qvol = to_float(item.get("quoteVolume"))
-        if qvol < MIN_QUOTE_VOL_24H:
-            continue
-        filtered.append({
-            "symbol": sym,
-            "price": price,
-            "qvol": qvol,
-            "chg24": to_float(item.get("priceChangePercent")),
-        })
-    filtered.sort(key=lambda x: x["qvol"], reverse=True)
-    return filtered[:MAX_COINS_TO_SCAN]
 
 
 def get_klines(symbol: str, interval: str = TIMEFRAME, limit: int = 120) -> list[list[Any]]:
@@ -145,12 +153,36 @@ def get_klines(symbol: str, interval: str = TIMEFRAME, limit: int = 120) -> list
     return r.json()
 
 
+def get_all_usdt_tickers() -> dict[str, dict[str, Any]]:
+    r = SESSION.get(f"{SPOT_BASE}/api/v3/ticker/24hr", timeout=20)
+    r.raise_for_status()
+    result: dict[str, dict[str, Any]] = {}
+    for item in r.json():
+        sym = str(item.get("symbol") or "")
+        if not sym.endswith("USDT") or sym in STABLE_EXCLUDE:
+            continue
+        if any(tag in sym for tag in ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")):
+            continue
+        price = to_float(item.get("lastPrice"))
+        high24 = to_float(item.get("highPrice"))
+        low24 = to_float(item.get("lowPrice"))
+        # فلتر تلقائي لاستبعاد العملات المستقرة حول $1.00
+        if 0.98 <= price <= 1.02 and price > 0 and ((high24 - low24) / price) < 0.008:
+            continue
+        result[sym] = {
+            "symbol": sym,
+            "price": price,
+            "qvol": to_float(item.get("quoteVolume")),
+            "chg24": to_float(item.get("priceChangePercent")),
+        }
+    return result
+
+
 def get_futures_metrics(symbol: str) -> dict[str, Any]:
-    """جلب Funding Rate و Open Interest ($) من OKX كخيار أول ثم Bybit كبديل."""
+    """جلب Funding Rate و Open Interest ($) من OKX أولاً ثم Bybit كبديل."""
     base = symbol.replace("USDT", "")
     info: dict[str, Any] = {"source": None, "funding_pct": None, "oi_usd": None}
 
-    # 1) OKX Public API v5 (لا يحتاج مفتاح)
     inst_id = f"{base}-USDT-SWAP"
     try:
         fr_r = SESSION.get(
@@ -183,7 +215,6 @@ def get_futures_metrics(symbol: str) -> dict[str, Any]:
     if info["funding_pct"] is not None or info["oi_usd"] is not None:
         return info
 
-    # 2) Bybit Public API v5 (بديل تلقائي إن لم توجد العملة في OKX)
     try:
         br = SESSION.get(
             f"{BYBIT_BASE}/v5/market/tickers",
@@ -206,6 +237,9 @@ def get_futures_metrics(symbol: str) -> dict[str, Any]:
     return info
 
 
+# =============================================================================
+# 5) المؤشرات الفنية واكتشاف شموع الانعكاس وحساب التصفية
+# =============================================================================
 def calc_ema(values: list[float], period: int) -> float:
     k = 2.0 / (period + 1)
     ema = values[0]
@@ -237,18 +271,296 @@ def calc_rsi(closes: list[float], period: int = 14) -> float:
 def calc_atr(highs: list[float], lows: list[float], closes: list[float], period: int = 14) -> float:
     trs = []
     for i in range(1, len(closes)):
-        tr = max(
-            highs[i] - lows[i],
-            abs(highs[i] - closes[i - 1]),
-            abs(lows[i] - closes[i - 1]),
+        trs.append(
+            max(
+                highs[i] - lows[i],
+                abs(highs[i] - closes[i - 1]),
+                abs(lows[i] - closes[i - 1]),
+            )
         )
-        trs.append(tr)
     if len(trs) < period:
         return sum(trs) / len(trs) if trs else 0.0
     return sum(trs[-period:]) / period
 
 
-def analyze_coin(pair: dict[str, Any]) -> dict[str, Any] | None:
+def detect_bullish_reversal(closed: list[list[Any]]) -> str | None:
+    """كشف شمعة مطرقة (Hammer) أو ابتلاع شرائي (Bullish Engulfing) على آخر شمعة مغلقة."""
+    if len(closed) < 2:
+        return None
+    prev_o, prev_c = to_float(closed[-2][1]), to_float(closed[-2][4])
+    o, h, l, c = (
+        to_float(closed[-1][1]),
+        to_float(closed[-1][2]),
+        to_float(closed[-1][3]),
+        to_float(closed[-1][4]),
+    )
+    body = abs(c - o)
+    total_range = h - l
+    lower_wick = min(o, c) - l
+    upper_wick = h - max(o, c)
+
+    # مطرقة شرائية
+    if total_range > 0 and body > 0 and lower_wick >= 2.0 * body and upper_wick <= 0.5 * body and c >= o:
+        return "شمعة مطرقة شرائية (Hammer)"
+
+    # ابتلاع شرائي
+    if prev_c < prev_o and c > o and c >= prev_o and o <= prev_c:
+        return "شمعة ابتلاع شرائي (Bullish Engulfing)"
+
+    return None
+
+
+def calc_isolated_liquidation_long(entry: float, leverage: int = LEVERAGE, mmr: float = MAINTENANCE_MARGIN_RATE) -> float:
+    """سعر التصفية التقريبي لمركز Long معزول: entry * (1 - 1/leverage + MMR)."""
+    imr = 1.0 / leverage
+    return max(entry * (1.0 - imr + mmr), 0.0)
+
+
+def get_btc_regime() -> dict[str, Any]:
+    """فلتر عام لحالة البيتكوين على فريم 4h يُحسب مرة واحدة لكل دورة."""
+    try:
+        klines = get_klines("BTCUSDT", TIMEFRAME, 120)
+        closed = klines[:-1]
+        closes = [to_float(k[4]) for k in closed]
+        last = closes[-1]
+        ema20 = calc_ema(closes[-60:], 20)
+        ema50 = calc_ema(closes[-100:], 50)
+        rsi = calc_rsi(closes, 14)
+
+        if last > ema20 > ema50 and rsi >= 48:
+            return {"status": "صاعد", "emoji": "🟢", "strong_bear": False, "price": last, "rsi": rsi}
+        if last < ema20 < ema50 and rsi <= 42:
+            return {"status": "هابط", "emoji": "🔴", "strong_bear": True, "price": last, "rsi": rsi}
+        return {"status": "مستقر", "emoji": "🟡", "strong_bear": False, "price": last, "rsi": rsi}
+    except Exception:
+        return {"status": "غير متاح", "emoji": "⚪", "strong_bear": False, "price": 0.0, "rsi": 50.0}
+
+
+# =============================================================================
+# 6) قوالب رسائل Telegram (القالب العام + التنبيه اللحظي)
+# =============================================================================
+def format_instant_alert(
+    symbol: str,
+    alert_title: str,
+    price: float,
+    reason: str,
+    status_line: str,
+    extra_note: str = "",
+) -> str:
+    extra_block = f"\n{extra_note}" if extra_note else ""
+    return (
+        f"🚨 <b>تنبيه لحظي - {symbol}</b>\n"
+        f"<b>نوع التنبيه:</b> {alert_title}\n"
+        f"<b>الفريم:</b> {TIMEFRAME} | <b>السعر الحالي:</b> {fmt_price(price)}\n"
+        f"<b>السبب:</b> {reason}\n"
+        f"<b>الحالة:</b> {status_line}"
+        f"{extra_block}\n\n"
+        f"<i>⚠️ دراسة فنية للمتابعة الورقية فقط – ليست توصية استثمارية.</i>"
+    )
+
+
+def format_full_report(
+    item: dict[str, Any],
+    btc: dict[str, Any],
+    fng_val: str,
+    fng_lbl: str,
+) -> str:
+    base = item["symbol"].replace("USDT", "")
+    entry = item["entry"]
+    sl = item["sl"]
+    tp1 = item["tp1"]
+    tp2 = item["tp2"]
+    liq = item["liq_20x"]
+    rr1 = item["rr1"]
+    rr_icon = "✅" if rr1 >= 1.5 else "❌"
+
+    liq_before_sl = liq >= sl
+    liq_warn_txt = "نعم ⚠️ (التصفية قبل وقف الخسارة!)" if liq_before_sl else "لا (وقف الخسارة قبل التصفية)"
+    edu_txt = (
+        "خطرة جداً على 20x — يجب رفع الوقف أو تقليل الرافعة/المتابعة سبوت"
+        if liq_before_sl
+        else "أكثر انضباطاً لكن تظل الرافعة 20x عالية المخاطر"
+    )
+
+    if item["funding_pct"] is not None:
+        fr = item["funding_pct"]
+        warn = " ⚠️ مرتفع" if abs(fr) >= FUNDING_WARN_PCT else ""
+        funding_str = f"{fr:+.4f}%{warn}"
+    else:
+        funding_str = "غير متاح"
+
+    oi_str = fmt_usd_compact(item["oi_usd"]) if item["oi_usd"] is not None else "غير متاح"
+    fut_src = f" ({item['fut_source']})" if item["fut_source"] else ""
+
+    btc_warn = "\n⚠️ <b>تحذير سوقي:</b> البيتكوين هابط حالياً — التعامل بحذر أعلى." if btc["strong_bear"] else ""
+    binance_url = f"https://www.binance.com/en/trade/{base}_USDT"
+    coinglass_url = f"https://www.coinglass.com/currencies/{base}"
+
+    return (
+        f"📊 <b>التقرير العام — {item['symbol']}</b>\n\n"
+        f"<b>1. بيانات السوق العامة:</b>\n"
+        f"• العملة: <b>{item['symbol']}</b> | الفريم: <b>{TIMEFRAME}</b>\n"
+        f"• السعر الحالي: <b>{fmt_price(item['price'])}</b> | التغير اليومي: <b>{item['chg24']:+.2f}%</b>\n"
+        f"• السيولة اليومية: {fmt_usd_compact(item['qvol'])}\n"
+        f"• حالة البيتكوين العامة: {btc['emoji']} <b>{btc['status']}</b>"
+        f"{btc_warn}\n\n"
+        f"<b>2. خطة التتبع الورقي - سبوت (Spot / Long):</b>\n"
+        f"• الدخول المرجعي: <b>{fmt_price(entry)}</b>\n"
+        f"• وقف الخسارة: {fmt_price(sl)} ({pct_diff(sl, entry)})\n"
+        f"• الهدف 1 (جزئي): {fmt_price(tp1)} ({pct_diff(tp1, entry)})\n"
+        f"• الهدف 2 (كلي): {fmt_price(tp2)} ({pct_diff(tp2, entry)})\n"
+        f"• تقييم المخاطرة/العائد (TP1): <b>1:{rr1:.2f}</b> {rr_icon}\n\n"
+        f"<b>3. محاكاة الرافعة {LEVERAGE}x معزول (Futures Isolated):</b>\n"
+        f"• الرافعة: <b>{LEVERAGE}x معزولة</b>\n"
+        f"• سعر التصفية التقريبي: <b>{fmt_price(liq)}</b> ({pct_diff(liq, entry)})\n"
+        f"• ⚠️ تنبيه: {liq_warn_txt}\n"
+        f"• الخلاصة التعليمية: {edu_txt}\n\n"
+        f"<b>4. مستويات الشارت والمؤشرات:</b>\n"
+        f"• أقرب دعم: {fmt_price(item['support'])} | أقرب مقاومة: {fmt_price(item['resistance'])}\n"
+        f"• RSI (14): <b>{item['rsi']:.1f}</b> | الفوليوم: <b>{item['vol_ratio']:.2f}x</b> من المتوسط\n"
+        f"• سبب الإشارة: {item['reason']}\n\n"
+        f"<b>5. بيانات الفيوتشر{fut_src}:</b>\n"
+        f"• التمويل: <b>{funding_str}</b> | الفائدة المفتوحة: <b>{oi_str}</b>\n"
+        f"• الخوف والطمع: <b>{fng_val}/100 ({fng_lbl})</b>\n\n"
+        f"<b>6. حالة التأكيد:</b>\n"
+        f"• حالة الإشارة: {item['state_label']}\n"
+        f"• شرط التفعيل: {item['trigger_condition']}\n\n"
+        f"🔗 <a href='{binance_url}'>Binance</a> | <a href='{coinglass_url}'>CoinGlass</a>\n"
+        f"<i>⚠️ دراسة فنية للمتابعة الورقية فقط – ليست توصية استثمارية.</i>"
+    )
+
+
+# =============================================================================
+# 7) تحديث الصفقات الورقية النشطة (التنبيهات اللحظية الستة)
+# =============================================================================
+def process_active_studies(
+    active: dict[str, dict[str, Any]],
+    tickers: dict[str, dict[str, Any]],
+) -> int:
+    updates_sent = 0
+    to_remove: list[str] = []
+
+    for sym, study in list(active.items()):
+        t = tickers.get(sym)
+        if not t:
+            continue
+        live_price = t["price"]
+        entry = to_float(study["entry"])
+        sl = to_float(study["sl"])
+        tp1 = to_float(study["tp1"])
+        tp2 = to_float(study["tp2"])
+        liq = to_float(study["liq_20x"])
+        confirm_level = to_float(study.get("confirm_level", entry * 1.01))
+        status = study.get("status", "WATCHING")
+        liq_alerted = bool(study.get("liq_alerted", False))
+
+        # 1) كسر وقف الخسارة -> إبطال (قبل الهدف 1) أو خروج (بعد الهدف 1)
+        if live_price <= sl:
+            if status in ("TP1_HIT",):
+                send_telegram(
+                    format_instant_alert(
+                        sym,
+                        "🔴 خروج / وقف خسارة",
+                        live_price,
+                        f"وصل السعر إلى وقف الخسارة {fmt_price(sl)} بعد تحقيق الهدف الأول.",
+                        "🔴 مغلقة (بعد TP1)",
+                    )
+                )
+            else:
+                send_telegram(
+                    format_instant_alert(
+                        sym,
+                        "⚪ إبطال",
+                        live_price,
+                        f"كُسر وقف الخسارة {fmt_price(sl)} قبل تحقيق الهدف الأول — تُلغى الدراسة.",
+                        "🔴 ملغاة",
+                    )
+                )
+            updates_sent += 1
+            to_remove.append(sym)
+            continue
+
+        # 2) تحقق الهدف الثاني (إغلاق كلي)
+        if live_price >= tp2:
+            send_telegram(
+                format_instant_alert(
+                    sym,
+                    "🔵 تحقق الهدف 2 (إغلاق كلي)",
+                    live_price,
+                    f"وصل السعر إلى الهدف الثاني {fmt_price(tp2)} ({pct_diff(tp2, entry)} من الدخول المرجعي).",
+                    "🟢 مكتملة (TP2)",
+                )
+            )
+            updates_sent += 1
+            to_remove.append(sym)
+            continue
+
+        # 3) تحقق الهدف الأول (إغلاق جزئي)
+        if live_price >= tp1 and status != "TP1_HIT":
+            study["status"] = "TP1_HIT"
+            send_telegram(
+                format_instant_alert(
+                    sym,
+                    "🔵 تحقق الهدف 1 (إغلاق جزئي)",
+                    live_price,
+                    f"وصل السعر إلى الهدف الأول {fmt_price(tp1)} ({pct_diff(tp1, entry)}).",
+                    "🟢 قيد المتابعة نحو الهدف 2",
+                )
+            )
+            updates_sent += 1
+            continue
+
+        # 4) اقتراب تصفية 20x معزول (90% من المسافة نحو التصفية)
+        if entry > liq and not liq_alerted:
+            warn_price = entry - (entry - liq) * LIQ_WARN_RATIO
+            if live_price <= warn_price:
+                study["liq_alerted"] = True
+                send_telegram(
+                    format_instant_alert(
+                        sym,
+                        "🔴 اقتراب تصفية (20x)",
+                        live_price,
+                        f"وصل السعر إلى 90% من المسافة نحو سعر التصفية التقريبي ({fmt_price(liq)}).",
+                        "🔴 خطر تصفية مرتفع (محاكاة 20x)",
+                    )
+                )
+                updates_sent += 1
+
+        # 5) تأكيد دخول (إغلاق شمعة 4h فوق مستوى التأكيد + فوليوم > المتوسط)
+        if status == "WATCHING":
+            try:
+                klines = get_klines(sym, TIMEFRAME, 30)
+                closed = klines[:-1]
+                last_close = to_float(closed[-1][4])
+                vols = [to_float(k[7]) for k in closed]
+                avg_vol20 = sum(vols[-21:-1]) / 20.0 if len(vols) >= 21 else 0.0
+                vol_ratio = (vols[-1] / avg_vol20) if avg_vol20 > 0 else 0.0
+                if last_close > confirm_level and vol_ratio > 1.0:
+                    study["status"] = "CONFIRMED"
+                    send_telegram(
+                        format_instant_alert(
+                            sym,
+                            "🟢 تأكيد دخول",
+                            last_close,
+                            f"أغلقت شمعة 4h فوق مستوى التأكيد {fmt_price(confirm_level)} بفوليوم {vol_ratio:.2f}x من المتوسط.",
+                            "🟢 مؤكدة",
+                        )
+                    )
+                    updates_sent += 1
+            except Exception:
+                pass
+            time.sleep(0.1)
+
+    for sym in to_remove:
+        active.pop(sym, None)
+
+    return updates_sent
+
+
+# =============================================================================
+# 8) فحص السوق لاكتشاف فرص ورقية جديدة (وفق شروط الفلترة)
+# =============================================================================
+def scan_new_setup(pair: dict[str, Any]) -> dict[str, Any] | None:
     sym = pair["symbol"]
     try:
         klines = get_klines(sym, TIMEFRAME, 120)
@@ -264,160 +576,152 @@ def analyze_coin(pair: dict[str, Any]) -> dict[str, Any] | None:
     vols = [to_float(k[7]) for k in closed]
 
     last_close = closes[-1]
-    ema20 = calc_ema(closes[-60:], 20)
-    ema50 = calc_ema(closes[-100:], 50)
     rsi14 = calc_rsi(closes, 14)
     atr14 = calc_atr(highs, lows, closes, 14)
-
     support = min(lows[-20:])
     resistance = max(highs[-20:])
-
     avg_vol20 = sum(vols[-21:-1]) / 20.0 if len(vols) >= 21 else 0.0
     vol_ratio = (vols[-1] / avg_vol20) if avg_vol20 > 0 else 0.0
 
-    signal_type = None
+    near_support = support > 0 and ((last_close - support) / support) <= NEAR_SUPPORT_PCT
+    reversal_candle = detect_bullish_reversal(closed)
+
+    # فلترة صارمة لمنع الإغراق:
+    # (أ) RSI < 30 + قرب دعم قوي، أو
+    # (ب) شمعة انعكاس شرائية (مطرقة / ابتلاع) عند دعم قوي مع RSI منخفض (< 38)
+    alert_kind = None
     reason = ""
+    if rsi14 < RSI_OVERSOLD_THRESHOLD and near_support:
+        if reversal_candle:
+            alert_kind = "REVERSAL"
+            reason = f"تشبّع بيعي (RSI {rsi14:.1f}) + {reversal_candle} قرب دعم قوي"
+        else:
+            alert_kind = "WATCH"
+            reason = f"RSI < 30 ({rsi14:.1f}) + السعر قريب من دعم {fmt_price(support)}"
+    elif reversal_candle and near_support and rsi14 <= 38.0:
+        alert_kind = "REVERSAL"
+        reason = f"{reversal_candle} قرب دعم {fmt_price(support)} مع RSI منخفض ({rsi14:.1f})"
 
-    if last_close > ema20 > ema50 and 42 <= rsi14 <= 68 and vol_ratio >= VOL_SPIKE_MULTIPLIER:
-        signal_type = "BULLISH"
-        reason = "اتجاه صاعد فوق EMA20/50 + زخم صحي + قفزة فوليوم"
-    elif last_close < ema20 < ema50 and 32 <= rsi14 <= 58 and vol_ratio >= VOL_SPIKE_MULTIPLIER:
-        signal_type = "BEARISH"
-        reason = "اتجاه هابط تحت EMA20/50 + ضغط بيع + قفزة فوليوم"
-    elif rsi14 >= 74 and vol_ratio >= 1.5:
-        signal_type = "OVERBOUGHT"
-        reason = "تشبّع شرائي متطرف (مراقبة تصحيح هابط)"
-    elif rsi14 <= 26 and vol_ratio >= 1.5:
-        signal_type = "OVERSOLD"
-        reason = "تشبّع بيعي حاد (مراقبة ارتداد فني)"
-
-    if not signal_type:
+    if not alert_kind:
         return None
 
-    # حساب المستويات الورقية عبر ATR
-    risk = max(atr14 * 1.2, last_close * 0.025)
-    if signal_type in ("BULLISH", "OVERSOLD"):
-        plan_dir = "LONG"
-        sl = max(last_close - risk, 0.0)
-        tp1 = last_close + risk * 1.5
-        tp2 = last_close + risk * 2.5
-    else:
-        plan_dir = "SHORT"
-        sl = last_close + risk
-        tp1 = max(last_close - risk * 1.5, 0.0)
-        tp2 = max(last_close - risk * 2.5, 0.0)
+    # حساب مستويات السبوت/Long الورقية + تصفية 20x معزولة ديناميكياً
+    entry = last_close
+    risk = max(atr14 * 1.2, entry * 0.025)
+    sl = max(min(support * 0.99, entry - risk), 0.0)
+    # تفادي وقف بعيد بشكل غير منطقي
+    if entry > 0 and (entry - sl) / entry > 0.15:
+        sl = entry * 0.88
+    actual_risk = max(entry - sl, entry * 0.02)
+    tp1 = entry + actual_risk * 1.5
+    tp2 = entry + actual_risk * 2.5
+    rr1 = (tp1 - entry) / actual_risk if actual_risk > 0 else 0.0
+    liq_20x = calc_isolated_liquidation_long(entry, LEVERAGE, MAINTENANCE_MARGIN_RATE)
+    confirm_level = max(highs[-1], entry * 1.005)
 
     fut = get_futures_metrics(sym)
 
+    state_label = "🟡 مراقبة"
+    trigger_condition = f"إغلاق شمعة 4h فوق {fmt_price(confirm_level)} مع فوليوم أعلى من المتوسط"
+
     return {
         "symbol": sym,
-        "base": sym.replace("USDT", ""),
-        "price": last_close,
+        "price": pair["price"],
         "qvol": pair["qvol"],
         "chg24": pair["chg24"],
-        "ema20": ema20,
-        "ema50": ema50,
-        "rsi": rsi14,
-        "vol_ratio": vol_ratio,
-        "support": support,
-        "resistance": resistance,
-        "signal": signal_type,
-        "reason": reason,
-        "plan_dir": plan_dir,
+        "entry": entry,
         "sl": sl,
         "tp1": tp1,
         "tp2": tp2,
+        "rr1": rr1,
+        "liq_20x": liq_20x,
+        "confirm_level": confirm_level,
+        "support": support,
+        "resistance": resistance,
+        "rsi": rsi14,
+        "vol_ratio": vol_ratio,
+        "reason": reason,
+        "alert_kind": alert_kind,
+        "reversal_candle": reversal_candle,
+        "state_label": state_label,
+        "trigger_condition": trigger_condition,
         "fut_source": fut["source"],
         "funding_pct": fut["funding_pct"],
         "oi_usd": fut["oi_usd"],
     }
 
 
-def pct_diff(target: float, entry: float) -> str:
-    if entry <= 0:
-        return "0.0%"
-    return f"{((target - entry) / entry) * 100:+.1f}%"
-
-
-def format_alert(info: dict[str, Any], fng_val: str, fng_lbl: str) -> str:
-    labels = {
-        "BULLISH": "🟢 إشارة صعود (مراقبة Spot / Long ورقي)",
-        "BEARISH": "🔴 إشارة هبوط (مراقبة Short ورقي / حذر شراء)",
-        "OVERBOUGHT": "🟠 تشبع شرائي (مراقبة Short ورقي / حذر شراء)",
-        "OVERSOLD": "🔵 تشبع بيعي (مراقبة ارتداد Spot / Long ورقي)",
-    }
-    title = labels.get(info["signal"], "📊 تنبيه فني")
-
-    if info["plan_dir"] == "LONG":
-        plan_header = "📝 <b>خطة التتبع الورقي (Spot / Long شراء):</b>"
-        entry_line = f"• دخول مرجعي ورقي: {fmt_price(info['price'])}"
-    else:
-        plan_header = "📝 <b>خطة التتبع الورقي (Futures Short بيع):</b>"
-        entry_line = f"• دخول Short ورقي مرجعي: {fmt_price(info['price'])}"
-
-    # تنسيق بيانات الفيوتشر (Funding / OI)
-    if info["funding_pct"] is not None:
-        fr = info["funding_pct"]
-        warn = " ⚠️ مرتفع" if abs(fr) >= FUNDING_WARN_PCT else ""
-        funding_str = f"{fr:+.4f}%{warn}"
-    else:
-        funding_str = "غير متاح"
-
-    oi_str = fmt_usd_compact(info["oi_usd"]) if info["oi_usd"] is not None else "غير متاح"
-    fut_src = f" ({info['fut_source']})" if info["fut_source"] else ""
-
-    binance_url = f"https://www.binance.com/en/trade/{info['base']}_USDT"
-    coinglass_url = f"https://www.coinglass.com/currencies/{info['base']}"
-
-    return (
-        f"<b>{title}</b>\n"
-        f"العملة: <b>{info['symbol']}</b> | الفريم: <b>{TIMEFRAME}</b>\n"
-        f"💵 السعر: <b>{fmt_price(info['price'])}</b> ({info['chg24']:+.2f}% يومياً)\n"
-        f"💧 السيولة اليومية: {fmt_usd_compact(info['qvol'])}\n\n"
-        f"{plan_header}\n"
-        f"{entry_line}\n"
-        f"• إبطال / وقف ورقي: {fmt_price(info['sl'])} ({pct_diff(info['sl'], info['price'])})\n"
-        f"• هدف ورقي 1 (إغلاق جزئي): {fmt_price(info['tp1'])} ({pct_diff(info['tp1'], info['price'])})\n"
-        f"• هدف ورقي 2 (إغلاق): {fmt_price(info['tp2'])} ({pct_diff(info['tp2'], info['price'])})\n\n"
-        f"📐 <b>مستويات الشارت (آخر 20 شمعة):</b>\n"
-        f"• أقرب دعم: {fmt_price(info['support'])}\n"
-        f"• أقرب مقاومة: {fmt_price(info['resistance'])}\n"
-        f"• RSI (14): <b>{info['rsi']:.1f}</b> | الفوليوم: <b>{info['vol_ratio']:.2f}x</b>\n"
-        f"• السبب: {info['reason']}\n\n"
-        f"🏛 <b>بيانات الفيوتشر{fut_src}:</b>\n"
-        f"• التمويل (Funding): <b>{funding_str}</b>\n"
-        f"• الفائدة المفتوحة (OI): <b>{oi_str}</b>\n"
-        f"• الخوف والطمع: <b>{fng_val}/100 ({fng_lbl})</b>\n\n"
-        f"🔗 <a href='{binance_url}'>Binance</a> | <a href='{coinglass_url}'>CoinGlass</a>\n"
-        f"<i>⚠️ سيناريو فني للمتابعة الورقية فقط — ليست توصية استثمارية.</i>"
-    )
-
-
 def main() -> None:
+    state = load_state()
+    active: dict[str, dict[str, Any]] = state["active"]
+
     fng_val, fng_lbl = get_fear_and_greed()
-    pairs = get_top_usdt_pairs()
+    btc = get_btc_regime()
+    tickers = get_all_usdt_tickers()
 
-    alerts: list[dict[str, Any]] = []
-    for p in pairs:
-        res = analyze_coin(p)
-        if res:
-            alerts.append(res)
-        time.sleep(0.15)
+    # 1) متابعة الصفقات الورقية النشطة وإرسال التنبيهات اللحظية عند تغير الحالة فقط
+    updates_sent = process_active_studies(active, tickers)
 
-    for info in alerts[:MAX_ALERTS_PER_RUN]:
-        send_telegram(format_alert(info, fng_val, fng_lbl))
+    # 2) فحص أعلى العملات سيولة للفرص الجديدة (يخفض العدد إذا البيتكوين هابط بقوة)
+    max_new = 2 if btc["strong_bear"] else MAX_NEW_ALERTS_PER_RUN
+    candidates = [t for t in tickers.values() if t["qvol"] >= MIN_QUOTE_VOL_24H]
+    candidates.sort(key=lambda x: x["qvol"], reverse=True)
+    candidates = candidates[:MAX_COINS_TO_SCAN]
+
+    new_sent = 0
+    for p in candidates:
+        sym = p["symbol"]
+        if sym in active:
+            continue  # Anti-Spam: لا يعيد إرسال عملة قيد المراقبة
+        setup = scan_new_setup(p)
+        if not setup:
+            time.sleep(0.12)
+            continue
+
+        # حفظها في الحالة لتتبعها تلقائياً في الدورات القادمة
+        active[sym] = {
+            "entry": setup["entry"],
+            "sl": setup["sl"],
+            "tp1": setup["tp1"],
+            "tp2": setup["tp2"],
+            "liq_20x": setup["liq_20x"],
+            "confirm_level": setup["confirm_level"],
+            "status": "WATCHING",
+            "liq_alerted": False,
+            "opened_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        if setup["alert_kind"] == "REVERSAL":
+            send_telegram(
+                format_instant_alert(
+                    sym,
+                    "🟡 شمعة انعكاس",
+                    setup["price"],
+                    setup["reason"],
+                    "🟡 مراقبة (بانتظار التأكيد)",
+                )
+            )
+            time.sleep(0.4)
+
+        send_telegram(format_full_report(setup, btc, fng_val, fng_lbl))
+        new_sent += 1
         time.sleep(0.5)
+
+        if new_sent >= max_new:
+            break
+
+    save_state(state)
 
     if IS_MANUAL:
         send_telegram(
-            f"✅ <b>بوت Binance الفني v3 (مستويات ورقية + Funding/OI) يعمل بنجاح!</b>\n"
-            f"• الفريم: <b>{TIMEFRAME}</b>\n"
-            f"• عملات مفحوصة: <b>{len(pairs)}</b>\n"
-            f"• سيناريوهات مطابقة الآن: <b>{len(alerts)}</b>\n"
+            f"✅ <b>بوت Binance العام v4 (20x معزول + Anti-Spam) يعمل بنجاح!</b>\n"
+            f"• حالة البيتكوين: {btc['emoji']} <b>{btc['status']}</b>\n"
+            f"• عملات مفحوصة: <b>{len(candidates)}</b>\n"
+            f"• تنبيهات جديدة: <b>{new_sent}</b> | تحديثات لحظية: <b>{updates_sent}</b>\n"
+            f"• صفقات ورقية نشطة بالمراقبة: <b>{len(active)}</b>\n"
             f"• الخوف والطمع: <b>{fng_val}/100 ({fng_lbl})</b>"
         )
 
 
 if __name__ == "__main__":
     main()
-
