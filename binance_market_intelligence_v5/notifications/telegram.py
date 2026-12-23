@@ -5,21 +5,52 @@ import requests
 TIMEOUT = 15
 
 
+def _fmt_price(val: Any) -> str:
+    try:
+        num = float(val)
+        if num <= 0:
+            return "غير محدد"
+        if num >= 100:
+            return f"{num:.2f}"
+        if num >= 1:
+            return f"{num:.4f}"
+        return f"{num:.6f}"
+    except Exception:
+        return "غير محدد"
+
+
 def format_signal_message(sig: dict[str, Any]) -> str:
+    market_type = str(sig.get("market_type") or "spot").strip().lower()
+    market_label = "⚡ FUTURES (ورقي)" if "fut" in market_type else "🪙 SPOT (ورقي)"
+    symbol = str(sig.get("symbol") or "").upper()
+    timeframe = str(sig.get("timeframe") or "1h")
+    direction = str(sig.get("direction") or "LONG").upper()
+    status = str(sig.get("status") or "open").lower()
+    score = sig.get("score", 0)
+
+    entry = _fmt_price(sig.get("entry_price"))
+    sl = _fmt_price(sig.get("stop_loss"))
+    tp1 = _fmt_price(sig.get("tp1"))
+    tp2 = _fmt_price(sig.get("tp2"))
+    rr_tp1 = sig.get("rr_tp1", "-")
+
     reasons = sig.get("reasons") or []
     if isinstance(reasons, list):
-        reasons_text = " • ".join(str(r) for r in reasons[:5])
+        reasons_text = " • ".join(str(r) for r in reasons[:4])
     else:
         reasons_text = str(reasons)
 
     lines = [
-        f"📡 *{sig.get('market_type', '').upper()}* | `{sig.get('symbol', '')}` ({sig.get('timeframe', '')})",
-        f"الاتجاه: *{sig.get('direction', '')}* | الحالة: `{sig.get('status', 'open')}` | التقييم: *{sig.get('score', 0)}*",
-        f"الدخول: `{sig.get('entry_price', 0)}` | وقف الخسارة: `{sig.get('stop_loss', 0)}`",
-        f"الهدف 1: `{sig.get('tp1', 0)}` (R:R `{sig.get('rr_tp1', 0)}`) | الهدف 2: `{sig.get('tp2', 0)}`",
+        f"🚨 *فرصة {market_label}* | `{symbol}` ({timeframe})",
+        f"الاتجاه: *{direction}* | الحالة: `{status}` | التقييم: *{score}*",
+        f"🎯 الدخول: `{entry}`",
+        f"🛑 وقف الخسارة (خروج): `{sl}`",
+        f"✅ الهدف 1: `{tp1}` (R:R `{rr_tp1}`)",
+        f"✅ الهدف 2: `{tp2}`",
     ]
     if reasons_text:
-        lines.append(f"الأسباب: {reasons_text}")
+        lines.append(f"📌 السبب: {reasons_text}")
+    lines.append("⚠️ متابعة ورقية فقط — ليست توصية استثمارية.")
     return "\n".join(lines)
 
 
