@@ -3,7 +3,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
@@ -17,6 +17,27 @@ from lifecycle import LifecycleEngine
 from notifications.telegram import send_telegram_message
 from strategies.futures_engine import evaluate_futures_opportunity
 from strategies.spot_engine import evaluate_spot_opportunity
+
+STABLE_BASES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "XUSD", "EUR", "GBP", "AEUR", "EURI"}
+
+
+def _is_stable_symbol(symbol: str) -> bool:
+    base = symbol.upper().replace("USDT", "").replace("BUSD", "")
+    return base in STABLE_BASES
+
+
+def _calc_distances(sig: dict[str, Any]) -> dict[str, Optional[float]]:
+    entry = sig.get("entry_price")
+    if entry is None:
+        return {}
+    entry_f = float(entry)
+    if entry_f <= 0:
+        return {}
+    out: dict[str, Optional[float]] = {}
+    for src_key, dst_key in [("stop_loss", "sl_pct"), ("tp1", "tp1_pct"), ("tp2", "tp2_pct")]:
+        val = sig.get(src_key)
+        out[dst_key] = ((float(val) - entry_f) / entry_f) * 100.0 if val is not None else None
+    return out
 
 
 def is_btc_bullish() -> bool:
@@ -82,7 +103,7 @@ def _build_lifecycle_payload(sig: dict[str, Any], btc_bullish: bool) -> dict[str
         "btc_state": "BULLISH" if btc_bullish else "BEARISH/NEUTRAL",
         "indicators": sig.get("indicators") or {},
         "futures_data": sig.get("futures_data") or {},
-        "distances": sig.get("distances") or {},
+        "distances": sig.get("distances") or _calc_distances(sig),
         "reason": reason_text,
         "score_breakdown": sig.get("score_breakdown") or reason_text,
         "meta": {"reasons": reasons or []},
@@ -122,9 +143,8 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
     fut_hits = 0
     now_ts = int(time.time())
 
-    # 1) فحص الفرص الجديدة وتسجيلها عبر دورة الحياة (مع منع التكرار)
     for symbol in symbols:
-        if symbol == "BTCUSDT":
+        if symbol == "BTCUSDT" or _is_stable_symbol(symbol):
             continue
 
         spot_signal = evaluate_spot_opportunity(symbol, btc_bullish=btc_bullish)
@@ -153,7 +173,6 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
             else:
                 registered_count += 1
 
-    # 2) متابعة الصفقات المفتوحة/المراقَبة على الشموع المغلقة فقط
     active_rows = storage.conn.execute(
         "SELECT * FROM paper_trades WHERE status IN ('WATCHING', 'ACTIVE', 'TP1_HIT')"
     ).fetchall()
@@ -166,16 +185,14 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
             continue
         last_candle = dict(klines[-1])
         last_candle["is_closed"] = True
-        funding_delta = 0.0
         engine.process_closed_candle(
             trade,
             last_candle,
             now_ts=now_ts,
-            funding_delta=funding_delta,
+            funding_delta=0.0,
         )
         tracked_count += 1
 
-    # 3) التقرير اليومي عند الطلب أو في آخر دورة لليوم UTC
     send_daily = os.environ.get("SEND_DAILY_REPORT", "0").strip() == "1"
     utc_now = datetime.now(timezone.utc)
     if send_daily or (utc_now.hour == 23 and utc_now.minute >= 45):
