@@ -6,6 +6,24 @@ from typing import Any
 
 VALID_STATUSES = {"open", "active", "new", "pending", "triggered", "closed"}
 
+REQUIRED_COLUMNS = {
+    "symbol": "TEXT NOT NULL DEFAULT ''",
+    "market_type": "TEXT NOT NULL DEFAULT 'spot'",
+    "direction": "TEXT NOT NULL DEFAULT 'LONG'",
+    "timeframe": "TEXT NOT NULL DEFAULT '1h'",
+    "candle_close_time": "INTEGER NOT NULL DEFAULT 0",
+    "score": "REAL NOT NULL DEFAULT 0",
+    "entry_price": "REAL NOT NULL DEFAULT 0",
+    "stop_loss": "REAL NOT NULL DEFAULT 0",
+    "tp1": "REAL NOT NULL DEFAULT 0",
+    "tp2": "REAL NOT NULL DEFAULT 0",
+    "rr_tp1": "REAL NOT NULL DEFAULT 0",
+    "reasons": "TEXT NOT NULL DEFAULT '[]'",
+    "status": "TEXT NOT NULL DEFAULT 'open'",
+    "alert_sent": "INTEGER NOT NULL DEFAULT 0",
+    "created_at": "TEXT DEFAULT CURRENT_TIMESTAMP",
+}
+
 
 class Storage:
     def __init__(self, db_path: str | Path) -> None:
@@ -35,12 +53,25 @@ class Storage:
                     tp1 REAL NOT NULL,
                     tp2 REAL NOT NULL,
                     rr_tp1 REAL NOT NULL,
-                    reasons TEXT NOT NULL,
-                    status TEXT NOT NULL,
+                    reasons TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'open',
                     alert_sent INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE(symbol, market_type, timeframe, candle_close_time)
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
                 )
+                """
+            )
+
+            existing_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(signals)").fetchall()
+            }
+            for col_name, col_def in REQUIRED_COLUMNS.items():
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE signals ADD COLUMN {col_name} {col_def}")
+
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_signals_unique
+                ON signals(symbol, market_type, timeframe, candle_close_time)
                 """
             )
             conn.commit()
@@ -67,7 +98,11 @@ class Storage:
         if normalized_status not in VALID_STATUSES:
             raise ValueError(f"حالة غير صالحة: {status}")
 
-        reasons_json = json.dumps(reasons, ensure_ascii=False) if not isinstance(reasons, str) else reasons
+        reasons_json = (
+            json.dumps(reasons, ensure_ascii=False)
+            if not isinstance(reasons, str)
+            else reasons
+        )
 
         with self._connect() as conn:
             cur = conn.execute(
