@@ -1,4 +1,3 @@
-import os
 import sys
 from pathlib import Path
 
@@ -30,6 +29,8 @@ def _normalize_status(raw_status: object) -> str:
     value = str(raw_status or "open").strip().lower()
     if value in {"open", "active", "new"}:
         return "open"
+    if value == "watch":
+        return "watching"
     return value
 
 
@@ -40,6 +41,9 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
 
     sent_count = 0
     saved_count = 0
+    duplicate_count = 0
+    mark_skip_count = 0
+    send_fail_count = 0
     spot_hits = 0
     fut_hits = 0
 
@@ -77,18 +81,31 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
             )
 
             if signal_id is None:
+                duplicate_count += 1
                 continue
 
             saved_count += 1
-            if sent_count < max_alerts and storage.mark_alert_sent(signal_id, status):
-                msg = format_signal_message(sig)
-                if send_telegram_message(msg):
-                    sent_count += 1
+            if sent_count >= max_alerts:
+                continue
+
+            if not storage.mark_alert_sent(signal_id, status):
+                mark_skip_count += 1
+                continue
+
+            sig_with_status = dict(sig)
+            sig_with_status["status"] = status
+            msg = format_signal_message(sig_with_status)
+            if send_telegram_message(msg):
+                sent_count += 1
+            else:
+                send_fail_count += 1
 
     print(
         f"BTC bullish: {btc_bullish} | Pairs: {len(symbols)} | "
         f"Spot hits: {spot_hits} | Futures hits: {fut_hits} | "
-        f"Saved signals: {saved_count} | Alerts sent: {sent_count}"
+        f"Saved signals: {saved_count} | Duplicates skipped: {duplicate_count} | "
+        f"Mark skipped: {mark_skip_count} | Send failed: {send_fail_count} | "
+        f"Alerts sent: {sent_count}"
     )
 
 
