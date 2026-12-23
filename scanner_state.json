@@ -7,10 +7,10 @@
       "tp2": 2.2893571428571438,
       "liq_20x": 2.000725,
       "confirm_level": 2.16,
-      "status": "WATCHING",
+      "status": "CONFIRMED",
       "liq_alerted": false,
       "opened_at": "2026-12-22T10:38:12.491474+00:00"
     }
   },
-  "last_run": "2026-12-22T20:46:32.650261+00:00"
+  "last_run": "2026-12-23T01:02:22.088228+00:00"
 }
