@@ -26,6 +26,13 @@ def is_btc_bullish() -> bool:
     return closes[-1] >= ema50[-1] and ema20[-1] >= ema50[-1] * 0.99
 
 
+def _normalize_status(raw_status: object) -> str:
+    value = str(raw_status or "open").strip().lower()
+    if value in {"open", "active", "new"}:
+        return "open"
+    return value
+
+
 def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
     storage = Storage(DB_PATH)
     btc_bullish = is_btc_bullish()
@@ -52,6 +59,7 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
             continue
 
         for sig in signals:
+            status = _normalize_status(sig.get("status"))
             signal_id = storage.save_signal(
                 symbol=sig["symbol"],
                 market_type=sig["market_type"],
@@ -65,14 +73,14 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
                 tp2=sig["tp2"],
                 rr_tp1=sig["rr_tp1"],
                 reasons=sig["reasons"],
-                status=sig["status"],
+                status=status,
             )
 
             if signal_id is None:
                 continue
 
             saved_count += 1
-            if sent_count < max_alerts and storage.mark_alert_sent(signal_id, sig["status"]):
+            if sent_count < max_alerts and storage.mark_alert_sent(signal_id, status):
                 msg = format_signal_message(sig)
                 if send_telegram_message(msg):
                     sent_count += 1
