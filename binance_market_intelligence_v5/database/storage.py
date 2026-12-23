@@ -4,7 +4,15 @@ from pathlib import Path
 from typing import Any
 
 
-VALID_STATUSES = {"open", "active", "new", "pending", "triggered", "closed"}
+VALID_STATUSES = {
+    "open",
+    "watching",
+    "active",
+    "new",
+    "pending",
+    "triggered",
+    "closed",
+}
 
 REQUIRED_COLUMNS = {
     "symbol": "TEXT NOT NULL DEFAULT ''",
@@ -23,6 +31,15 @@ REQUIRED_COLUMNS = {
     "alert_sent": "INTEGER NOT NULL DEFAULT 0",
     "created_at": "TEXT DEFAULT CURRENT_TIMESTAMP",
 }
+
+
+def _normalize_status(status: Any) -> str:
+    normalized = str(status or "open").strip().lower()
+    if normalized == "active":
+        return "open"
+    if normalized == "watch":
+        return "watching"
+    return normalized
 
 
 class Storage:
@@ -92,9 +109,7 @@ class Storage:
         reasons: Any,
         status: str = "open",
     ) -> int | None:
-        normalized_status = str(status or "open").strip().lower()
-        if normalized_status == "active":
-            normalized_status = "open"
+        normalized_status = _normalize_status(status)
         if normalized_status not in VALID_STATUSES:
             raise ValueError(f"حالة غير صالحة: {status}")
 
@@ -135,9 +150,7 @@ class Storage:
             return int(cur.lastrowid)
 
     def mark_alert_sent(self, signal_id: int, status: str) -> bool:
-        normalized_status = str(status or "open").strip().lower()
-        if normalized_status == "active":
-            normalized_status = "open"
+        normalized_status = _normalize_status(status)
         if normalized_status not in VALID_STATUSES:
             return False
 
