@@ -105,7 +105,7 @@ class LifecycleEngine:
                         self.send_message(format_stop_or_invalidated(
                             trade, is_before_entry=True, exit_price=sl,
                             reason="إبطال الفكرة قبل تحقق الدخول",
-                            pnl_pct=0.0, r_multiple=0.0, final_status="INVALIDATED",
+                            pnl_pct=0.0, r_mult=0.0, final_status="INVALIDATED",
                         ))
                 return
 
@@ -139,7 +139,7 @@ class LifecycleEngine:
                 if self.storage.can_send_event(uid, "SL_HIT", event_id):
                     self.send_message(format_stop_or_invalidated(
                         trade, is_before_entry=False, exit_price=stop, reason=reason,
-                        pnl_pct=net_pct, r_multiple=r_mult, final_status="CLOSED / SL HIT",
+                        pnl_pct=net_pct, r_mult=r_mult, final_status="CLOSED / SL HIT",
                     ))
             return
 
