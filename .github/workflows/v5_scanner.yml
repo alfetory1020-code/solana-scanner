@@ -2,12 +2,15 @@ name: Binance Market Intelligence v5
 
 on:
   schedule:
-        - cron: "15 * * * *"
-  
+    - cron: "15 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: v5-scanner
+  cancel-in-progress: false
 
 jobs:
   scan:
@@ -24,18 +27,21 @@ jobs:
       - name: Install dependencies
         run: pip install requests
 
+      - name: Check project
+        run: python binance_market_intelligence_v5/check_project.py
+
       - name: Run v5 scanner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          
         run: python binance_market_intelligence_v5/main.py
 
-      - name: Commit SQLite state
+      - name: Commit state
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add binance_market_intelligence_v5/database/v5_state.db || true
+          git add binance_market_intelligence_v5/scanner_state.json || true
           if ! git diff --staged --quiet; then
             git commit -m "chore: update v5 sqlite state"
             git push
