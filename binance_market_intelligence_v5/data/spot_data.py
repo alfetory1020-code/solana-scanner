@@ -13,19 +13,29 @@ HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 
 def _get_json(path: str, params: dict | None = None) -> dict | list | None:
+    error = "unknown"
     for base_url in BASE_URLS:
         try:
-            resp = requests.get(
-                f"{base_url}{path}",
-                params=params,
-                headers=HEADERS,
-                timeout=TIMEOUT,
-            )
+            resp = requests.get(f"{base_url}{path}", params=params, headers=HEADERS, timeout=TIMEOUT)
+            # طلب خاطئ (رمز غير موجود) أو تجاوز الحد: لا فائدة من تجربة بقية الروابط
+            if resp.status_code in (400, 418, 429):
+                print(f"Binance {resp.status_code}: {path} {params}")
+                return None
             resp.raise_for_status()
             return resp.json()
-        except Exception:
-            continue
+        except (requests.RequestException, ValueError) as exc:
+            error = type(exc).__name__
+    print(f"Binance request failed ({error}): {path} {params}")
     return None
+
+
+def _is_leveraged(symbol: str, all_symbols: set[str]) -> bool:
+    """BTCUPUSDT رمز رافعة لأن BTCUSDT موجود، أما JUPUSDT فعملة عادية."""
+    base = symbol.removesuffix("USDT")
+    return any(
+        base.endswith(s) and f"{base.removesuffix(s)}USDT" in all_symbols
+        for s in ("UP", "DOWN", "BULL", "BEAR")
+    )
 
 
 def get_top_usdt_pairs(limit: int = 50) -> list[str]:
@@ -34,13 +44,13 @@ def get_top_usdt_pairs(limit: int = 50) -> list[str]:
     if not isinstance(data, list):
         return []
 
-    excluded_suffixes = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")
     stable_bases = ("USDCUSDT", "FDUSDUSDT", "DAIUSDT", "TUSDUSDT", "USDPUSDT", "EURUSDT")
+    all_symbols = {item.get("symbol", "") for item in data}
 
     pairs = []
     for item in data:
         symbol = item.get("symbol", "")
-        if not symbol.endswith("USDT") or symbol in stable_bases or symbol.endswith(excluded_suffixes):
+        if not symbol.endswith("USDT") or symbol in stable_bases or _is_leveraged(symbol, all_symbols):
             continue
         try:
             quote_vol = float(item.get("quoteVolume", 0))
@@ -58,9 +68,8 @@ def get_closed_klines(symbol: str, interval: str = "1h", limit: int = 250) -> li
     if not isinstance(raw, list):
         return []
 
-    closed = drop_unclosed_candle(raw, close_time_index=6)
     candles = []
-    for row in closed:
+    for row in drop_unclosed_candle(raw, close_time_index=6):
         if len(row) < 7:
             continue
         candles.append(
