@@ -39,7 +39,6 @@ def _net_pct_after_costs(
     fee_rate: float,
     funding_acc: float,
 ) -> float:
-    # رسوم دخول وخروج تقديرية + انزلاق مدمج في fee_rate، بالإضافة للتمويل في FUTURES
     round_trip_fee_pct = fee_rate * 2.0 * 100.0
     funding_pct = funding_acc * 100.0 if market_type.upper() == "FUTURES" else 0.0
     return gross_pct - round_trip_fee_pct - funding_pct
@@ -65,10 +64,6 @@ class LifecycleEngine:
         now_ts: int,
         funding_delta: float = 0.0,
     ) -> None:
-        """
-        يقبل شمعة مغلقة فقط (candle['is_closed'] == True).
-        يطبق قاعدة الحسم المحافظ: إذا تحقق SL و TP داخل نفس الشمعة، يُحسم SL أولاً.
-        """
         if not candle.get("is_closed", False):
             return
 
@@ -88,7 +83,7 @@ class LifecycleEngine:
         close = float(candle["close"])
         close_time = int(candle["close_time"])
 
-        # 1) فحص انتهاء الصلاحية قبل الدخول
+        # 1) انتهاء الصلاحية قبل الدخول
         expires_at = trade.get("expires_at")
         if status == "WATCHING" and expires_at and now_ts >= int(expires_at):
             if self.storage.transition_trade(uid, "EXPIRED", exit_price=close, exit_reason="EXPIRED"):
@@ -96,11 +91,11 @@ class LifecycleEngine:
                     self.send_message(format_expired(trade))
             return
 
-        # 2) إبطال الإشارة قبل الدخول إذا انكسر الوقف قبل تحقق الدخول
+        # 2) إبطال قبل الدخول إذا انكسر الوقف دون لمس الدخول
         if status == "WATCHING":
-            sl_hit_pre = (low <= sl) if direction != "SHORT" else (high >= sl)
-            entry_hit = (low <= entry <= high) if direction != "SHORT" else (low <= entry <= high)
-            if sl_hit_pre and not entry_hit:
+            sl_hit_pre = (high >= sl) if direction == "SHORT" else (low <= sl)
+            entry_touched = low <= entry <= high
+            if sl_hit_pre and not entry_touched:
                 if self.storage.transition_trade(
                     uid,
                     "INVALIDATED",
@@ -123,18 +118,20 @@ class LifecycleEngine:
                         )
                 return
 
-            # تأكيد الدخول عند إغلاق شمعة تحقق شرط الدخول
-            confirmed = (close >= entry) if direction != "SHORT" else (close <= entry)
+            # تأكيد الدخول: إغلاق مؤكد أو اختراق واضح لمستوى الدخول
+            confirmed = (close <= entry) if direction == "SHORT" else (close >= entry)
             if confirmed:
                 if self.storage.transition_trade(uid, "ACTIVE", funding_delta=funding_delta):
+                    trade = dict(trade)
+                    trade["status"] = "ACTIVE"
+                    status = "ACTIVE"
                     if self.storage.can_send_event(uid, "ENTRY_CONFIRMED", str(close_time)):
                         t_copy = dict(trade)
                         t_copy["confirm_close"] = close
-                        t_copy["confirm_rule"] = "إغلاق شمعة مؤكدة فوق/تحت مستوى الدخول"
+                        t_copy["confirm_rule"] = "إغلاق شمعة مؤكدة عند/بعد مستوى الدخول"
                         self.send_message(format_entry_confirmed(t_copy))
-                status = "ACTIVE"
 
-        # 3) متابعة الصفقات النشطة أو التي حققت TP1
+        # 3) متابعة الصفقة النشطة أو بعد TP1
         if status in {"ACTIVE", "TP1_HIT"}:
             if direction == "SHORT":
                 sl_hit = high >= sl
@@ -145,7 +142,7 @@ class LifecycleEngine:
                 tp1_hit = high >= tp1
                 tp2_hit = high >= tp2
 
-            # أولوية قصوى: إذا تعارض SL مع TP داخل نفس الشمعة، يُحسم SL أولاً
+            # أولوية قصوى لوقف الخسارة إذا تعارضا داخل نفس الشمعة
             if sl_hit and (tp1_hit or tp2_hit):
                 tp1_hit = False
                 tp2_hit = False
@@ -181,7 +178,6 @@ class LifecycleEngine:
                 gross_pct = _calc_pnl_pct(direction, entry, tp2)
                 net_pct = _net_pct_after_costs(gross_pct, market, fee_rate, funding_acc)
                 r_mult = _calc_r_multiple(direction, entry, sl, tp2)
-                total_r = self.get_total_paper_r() + r_mult
                 if self.storage.transition_trade(
                     uid,
                     "CLOSED_TP2",
@@ -191,6 +187,7 @@ class LifecycleEngine:
                     r_multiple=r_mult,
                     funding_delta=funding_delta,
                 ):
+                    total_r = self.get_total_paper_r()
                     if self.storage.can_send_event(uid, "TP2_HIT", str(close_time)):
                         self.send_message(
                             format_tp2_hit(trade, tp2, net_pct, r_mult, total_r)
@@ -236,7 +233,6 @@ class LifecycleEngine:
         rr_vals = [float(t["rr_tp1"]) for t in trades if t["rr_tp1"] is not None]
         avg_rr = (sum(rr_vals) / len(rr_vals)) if rr_vals else 0.0
 
-        # Max Drawdown على منحنى R التراكمي
         peak = 0.0
         curve = 0.0
         max_dd_r = 0.0
@@ -247,7 +243,7 @@ class LifecycleEngine:
             dd = peak - curve
             if dd > max_dd_r:
                 max_dd_r = dd
-        max_drawdown_pct = -max_dd_r * 1.0  # تقدير نسبي لوحدة المخاطرة (1R ≈ 1%)
+        max_drawdown_pct = -max_dd_r * 1.0
 
         spot_r = sum(float(t["r_multiple"] or 0.0) for t in closed if t["market_type"] == "SPOT")
         futures_r = sum(float(t["r_multiple"] or 0.0) for t in closed if t["market_type"] == "FUTURES")
