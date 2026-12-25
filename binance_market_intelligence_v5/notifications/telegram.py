@@ -1,5 +1,6 @@
 import html
 import json
+import math
 import os
 import re
 import time
@@ -35,7 +36,11 @@ def _fmt_num(val: Any, decimals: int = 6, suffix: str = "") -> str:
     if not _has_val(val):
         return "غير متاح"
     try:
-        return f"{float(val):.{decimals}f}{suffix}"
+        num = float(val)
+        # العملات الرخيصة (مثل PEPE): أظهر 4 أرقام معنوية
+        if decimals == 6 and 0 < abs(num) < 0.01:
+            decimals = 3 - math.floor(math.log10(abs(num)))
+        return f"{num:.{decimals}f}{suffix}"
     except (TypeError, ValueError):
         return _esc(val)
 
@@ -70,7 +75,7 @@ def format_new_opportunity(sig: dict[str, Any]) -> str:
     lines = [
         f"{_market_badge(market)} — <b>{_esc(sig.get('symbol', 'غير متاح'))}</b>",
         f"الاتجاه: <b>{_esc(sig.get('direction', 'غير متاح'))}</b> | الحالة: <b>{_esc(sig.get('status', 'WATCHING'))}</b> | التقييم: <b>{sig.get('score', 'غير متاح')}/100</b>",
-        f"الأطر: <code>4H + 1H + 15M</code> | BTC: <code>{_esc(sig.get('btc_state', 'غير متاح'))}</code>",
+        f"الأطر: <code>4H + 1H</code> | BTC: <code>{_esc(sig.get('btc_state', 'غير متاح'))}</code>",
         LINE,
         "🎯 <b>خطة الصفقة</b>",
     ]
