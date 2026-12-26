@@ -13,7 +13,12 @@ W_PULLBACK = 10   # السعر قريب من EMA20 (ليس مطاردة)
 VOLUME_RATIO = 1.2
 MAX_EXTENSION_ATR = 2.5   # أبعد من هذا عن EMA20 = دخول متأخر، مرفوض
 MAX_RISK_PCT = 0.08       # وقف أبعد من 8% خطير مع الرافعة
+MIN_ATR_PCT = 0.0015      # تذبذب أقل من 0.15% = عملة شبه ثابتة
 BTC_FILTER = True
+STABLE_BASES = {
+    "USDC", "FDUSD", "TUSD", "USDP", "DAI", "XUSD", "EUR", "GBP", "AEUR", "EURI",
+    "RLUSD", "USD1", "USDE", "PYUSD", "BFUSD", "USDD", "BUSD", "U",
+}
 
 
 def _wilder(values: list[float], period: int) -> float:
@@ -44,6 +49,35 @@ def _atr(candles: list[dict[str, Any]], period: int = 14) -> float:
     return _wilder(trs, period)
 
 
+def _adx(candles: list[dict], period: int = 14) -> float | None:
+    """ADX بطريقة Wilder (للعرض فقط، لا يدخل في النقاط)."""
+    if len(candles) < period * 2 + 1:
+        return None
+    trs, plus, minus = [], [], []
+    for prev, cur in zip(candles, candles[1:]):
+        high, low = float(cur["high"]), float(cur["low"])
+        up = high - float(prev["high"])
+        down = float(prev["low"]) - low
+        prev_close = float(prev["close"])
+        trs.append(max(high - low, abs(high - prev_close), abs(low - prev_close)))
+        plus.append(up if up > down and up > 0 else 0.0)
+        minus.append(down if down > up and down > 0 else 0.0)
+
+    tr_s, plus_s, minus_s = sum(trs[:period]), sum(plus[:period]), sum(minus[:period])
+    dx = []
+    for i in range(period, len(trs)):
+        tr_s += trs[i] - tr_s / period
+        plus_s += plus[i] - plus_s / period
+        minus_s += minus[i] - minus_s / period
+        total = plus_s + minus_s
+        dx.append(100.0 * abs(plus_s - minus_s) / total if total > 0 and tr_s > 0 else 0.0)
+
+    value = sum(dx[:period]) / period
+    for item in dx[period:]:
+        value = (value * (period - 1) + item) / period
+    return value
+
+
 def _trend(closes: list[float]) -> Optional[str]:
     ema20, ema50 = ema(closes, 20)[-1], ema(closes, 50)[-1]
     if closes[-1] > ema20 > ema50:
@@ -64,8 +98,10 @@ def evaluate_futures_opportunity(
     min_score: int = 75,
     btc_bullish: Optional[bool] = None,
 ) -> Optional[dict[str, Any]]:
+    if symbol.upper().removesuffix("USDT") in STABLE_BASES:
+        return None
     candles = get_closed_klines(symbol, interval=timeframe, limit=limit)
-    if not candles or len(candles) < 60 or not candles[-1].get("close_time"):
+    if not candles or len(candles) < 200 or not candles[-1].get("close_time"):
         return None
 
     closes = [float(c["close"]) for c in candles]
@@ -73,6 +109,8 @@ def evaluate_futures_opportunity(
     atr14 = _atr(candles)
     direction = _trend(closes)
     if entry <= 0 or atr14 <= 0 or not direction:
+        return None
+    if atr14 / entry < MIN_ATR_PCT:
         return None
     is_long = direction == "LONG"
 
@@ -105,9 +143,12 @@ def evaluate_futures_opportunity(
     volumes = [float(c.get("volume") or 0.0) for c in candles[-21:]]
     avg_volume = sum(volumes[:-1]) / 20
     vol_ratio = volumes[-1] / avg_volume if avg_volume > 0 else 0.0
-    if vol_ratio >= VOLUME_RATIO:
+    # الحجم يُحتسب فقط إذا كانت الشمعة في اتجاه الصفقة
+    candle_open = float(candles[-1]["open"])
+    same_side = entry > candle_open if is_long else entry < candle_open
+    if same_side and vol_ratio >= VOLUME_RATIO:
         score += W_VOLUME
-        reasons.append(f"حجم {vol_ratio:.1f}x من المتوسط")
+        reasons.append(f"حجم داعم {vol_ratio:.1f}x من المتوسط")
 
     if extension <= 1.0:
         score += W_PULLBACK
@@ -142,7 +183,9 @@ def evaluate_futures_opportunity(
         "indicators": {
             "ema20": ema20,
             "ema50": ema(closes, 50)[-1],
+            "ema200": ema(closes, 200)[-1],
             "rsi14": rsi14,
+            "adx": _adx(candles),
             "vol_vs_20ma_pct": (vol_ratio - 1) * 100 if avg_volume > 0 else None,
         },
         "status": "OPEN",
