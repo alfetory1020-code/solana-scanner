@@ -14,6 +14,7 @@ VOLUME_RATIO = 1.2
 MAX_EXTENSION_ATR = 2.5   # أبعد من هذا عن EMA20 = دخول متأخر، مرفوض
 MAX_RISK_PCT = 0.08       # وقف أبعد من 8% خطير مع الرافعة
 MIN_ATR_PCT = 0.0015      # تذبذب أقل من 0.15% = عملة شبه ثابتة
+MIN_ADX = 20              # أقل من هذا = سوق عرضي، مرفوض
 BTC_FILTER = True
 STABLE_BASES = {
     "USDC", "FDUSD", "TUSD", "USDP", "DAI", "XUSD", "EUR", "GBP", "AEUR", "EURI",
@@ -117,6 +118,10 @@ def evaluate_futures_opportunity(
     if BTC_FILTER and btc_bullish is not None and is_long != btc_bullish:
         return None
 
+    adx14 = _adx(candles)
+    if adx14 is None or adx14 < MIN_ADX:
+        return None
+
     rsi14 = _rsi(closes)
     if not (40 <= rsi14 <= 72 if is_long else 28 <= rsi14 <= 60):
         return None
@@ -185,7 +190,7 @@ def evaluate_futures_opportunity(
             "ema50": ema(closes, 50)[-1],
             "ema200": ema(closes, 200)[-1],
             "rsi14": rsi14,
-            "adx": _adx(candles),
+            "adx": adx14,
             "vol_vs_20ma_pct": (vol_ratio - 1) * 100 if avg_volume > 0 else None,
         },
         "status": "OPEN",
