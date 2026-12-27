@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 DISCLAIMER = "⚠️ <i>متابعة ورقية فقط — لا يتم تنفيذ صفقات حقيقية.</i>"
 LINE = "━━━━━━━━━━━━━━━━━━━━"
+SPOT_API = "https://data-api.binance.vision"
 
 
 def _has_val(val: Any) -> bool:
@@ -61,82 +62,186 @@ def _fmt_r(val: Any) -> str:
     return f"{sign}{num:.2f}R"
 
 
+def _fmt_price(val: Any) -> str:
+    if not _has_val(val):
+        return "غير متاح"
+    num = float(val)
+    if num >= 100:
+        return f"${num:,.2f}"
+    if num >= 1:
+        return f"${num:,.4f}"
+    return f"${_fmt_num(num)}"
+
+
+def _fmt_usd(val: Any) -> str:
+    if not _has_val(val):
+        return "غير متاح"
+    num = float(val)
+    if num >= 1e9:
+        return f"${num / 1e9:.2f}B"
+    if num >= 1e6:
+        return f"${num / 1e6:.1f}M"
+    return f"${num:,.0f}"
+
+
 def _market_badge(market_type: str) -> str:
     m = str(market_type or "SPOT").upper()
     return "🪙 <b>SPOT</b>" if m == "SPOT" else "⚡ <b>FUTURES</b>"
 
 
+# =========================================================
+# بيانات إضافية للرسالة (للعرض فقط). أي فشل لا يمنع الإرسال
+# =========================================================
+def _get_json(url: str) -> Any:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "BMI/5.2"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        print(f"Extra data error: {type(exc).__name__}")
+        return None
+
+
+def _ticker(symbol: str) -> dict:
+    data = _get_json(f"{SPOT_API}/api/v3/ticker/24hr?symbol={symbol}")
+    try:
+        return {
+            "price": float(data["lastPrice"]),
+            "change": float(data["priceChangePercent"]),
+            "volume": float(data["quoteVolume"]),
+        }
+    except (TypeError, KeyError, ValueError):
+        return {}
+
+
+def _levels(symbol: str) -> tuple:
+    """أقرب دعم ومقاومة من آخر 30 شمعة ساعة مغلقة."""
+    data = _get_json(f"{SPOT_API}/api/v3/klines?symbol={symbol}&interval=1h&limit=31")
+    try:
+        closed = data[:-1]
+        return min(float(k[3]) for k in closed), max(float(k[2]) for k in closed)
+    except (TypeError, ValueError, IndexError):
+        return None, None
+
+
+def _derivatives(symbol: str) -> dict:
+    """التمويل والعقود المفتوحة من OKX، ثم Bybit كبديل."""
+    inst = f"{symbol.removesuffix('USDT')}-USDT-SWAP"
+    out: dict = {}
+    data = _get_json(f"https://www.okx.com/api/v5/public/funding-rate?instId={inst}")
+    try:
+        out["funding"] = float(data["data"][0]["fundingRate"]) * 100
+        out["source"] = "OKX"
+    except (TypeError, KeyError, IndexError, ValueError):
+        pass
+    data = _get_json(f"https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={inst}")
+    try:
+        out["oi"] = float(data["data"][0]["oiUsd"])
+        out["source"] = "OKX"
+    except (TypeError, KeyError, IndexError, ValueError):
+        pass
+    if out:
+        return out
+    data = _get_json(f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={symbol}")
+    try:
+        row = data["result"]["list"][0]
+        return {
+            "funding": float(row["fundingRate"]) * 100,
+            "oi": float(row["openInterestValue"]),
+            "source": "Bybit",
+        }
+    except (TypeError, KeyError, IndexError, ValueError):
+        return {}
+
+
+def _fear_greed() -> str:
+    data = _get_json("https://api.alternative.me/fng/?limit=1")
+    try:
+        item = data["data"][0]
+        return f"{item['value']}/100 ({item['value_classification']})"
+    except (TypeError, KeyError, IndexError):
+        return "غير متاح"
+
+
 def format_new_opportunity(sig: dict[str, Any]) -> str:
     market = str(sig.get("market_type", "SPOT")).upper()
+    symbol = str(sig.get("symbol", "")).upper()
+    direction = str(sig.get("direction", "LONG")).upper()
+    is_short = direction == "SHORT"
     ind = sig.get("indicators") or {}
-    fut = sig.get("futures_data") or {}
     dist = sig.get("distances") or {}
 
-    lines = [
-        f"{_market_badge(market)} — <b>{_esc(sig.get('symbol', 'غير متاح'))}</b>",
-        f"الاتجاه: <b>{_esc(sig.get('direction', 'غير متاح'))}</b> | الحالة: <b>{_esc(sig.get('status', 'WATCHING'))}</b> | التقييم: <b>{sig.get('score', 'غير متاح')}/100</b>",
-        f"الأطر: <code>4H + 1H</code> | BTC: <code>{_esc(sig.get('btc_state', 'غير متاح'))}</code>",
-        LINE,
-        "🎯 <b>خطة الصفقة</b>",
-    ]
+    ticker = _ticker(symbol)
+    support, resistance = ind.get("support"), ind.get("resistance")
+    if not _has_val(support) or not _has_val(resistance):
+        support, resistance = _levels(symbol)
 
+    lines = [
+        f"📊 <b>التقرير العام — {_esc(symbol)} ({_esc(direction)})</b>",
+        f"{_market_badge(market)} | الحالة: <b>{_esc(sig.get('status', 'WATCHING'))}</b> | التقييم: <b>{sig.get('score', 'غير متاح')}/100</b>",
+        "",
+        "<b>1. بيانات السوق العامة:</b>",
+        f"• الأطر: <code>4H + 1H</code>",
+        f"• السعر الحالي: <b>{_fmt_price(ticker.get('price'))}</b> | التغير اليومي: <b>{_fmt_pct(ticker.get('change'))}</b>",
+        f"• السيولة اليومية: {_fmt_usd(ticker.get('volume'))}",
+        f"• حالة البيتكوين: <code>{_esc(sig.get('btc_state', 'غير متاح'))}</code>",
+        "",
+        "<b>2. خطة التتبع الورقي:</b>",
+    ]
     for label, key, pct_key in (
-        ("الدخول:  ", "entry_price", None),
-        ("الوقف:   ", "stop_loss", "sl_pct"),
-        ("الهدف 1: ", "tp1", "tp1_pct"),
-        ("الهدف 2: ", "tp2", "tp2_pct"),
+        ("الدخول", "entry_price", None),
+        ("وقف الخسارة", "stop_loss", "sl_pct"),
+        ("الهدف 1 (جزئي)", "tp1", "tp1_pct"),
+        ("الهدف 2 (كلي)", "tp2", "tp2_pct"),
     ):
         if _has_val(sig.get(key)):
-            text = f"• {label}<code>{_fmt_num(sig.get(key))}</code>"
+            text = f"• {label}: <b>{_fmt_price(sig.get(key))}</b>"
             if pct_key and _has_val(dist.get(pct_key)):
-                text += f"  (<code>{_fmt_pct(dist.get(pct_key))}</code>)"
+                text += f" ({_fmt_pct(dist.get(pct_key))})"
             lines.append(text)
     if _has_val(sig.get("rr_tp1")):
-        lines.append(f"• نسبة R:R: <code>{_fmt_num(sig.get('rr_tp1'), 2)}</code>")
+        lines.append(f"• المخاطرة/العائد (TP1): <b>1:{_fmt_num(sig.get('rr_tp1'), 2)}</b>")
 
-    ind_lines: list[str] = []
-    if any(_has_val(ind.get(k)) for k in ("ema20", "ema50", "ema200")):
-        ind_lines.append(
-            f"• EMA 20/50/200: <code>{_fmt_num(ind.get('ema20'))}</code> / <code>{_fmt_num(ind.get('ema50'))}</code> / <code>{_fmt_num(ind.get('ema200'))}</code>"
-        )
-    if _has_val(ind.get("rsi14")) or _has_val(ind.get("adx")):
-        ind_lines.append(
-            f"• RSI (14): <code>{_fmt_num(ind.get('rsi14'), 2)}</code> | ADX: <code>{_fmt_num(ind.get('adx'), 2)}</code>"
-        )
-    if _has_val(ind.get("macd")) or _has_val(ind.get("vwap")):
-        ind_lines.append(
-            f"• MACD: <code>{_esc(ind.get('macd', 'غير متاح'))}</code> | VWAP: <code>{_fmt_num(ind.get('vwap'))}</code>"
-        )
-    if _has_val(ind.get("vol_vs_20ma_pct")):
-        ind_lines.append(f"• الحجم vs 20MA: <code>{_fmt_pct(ind.get('vol_vs_20ma_pct'))}</code>")
-    if _has_val(ind.get("support")) or _has_val(ind.get("resistance")):
-        ind_lines.append(
-            f"• الدعم / المقاومة: <code>{_fmt_num(ind.get('support'))}</code> / <code>{_fmt_num(ind.get('resistance'))}</code>"
-        )
-    if ind_lines:
-        lines.extend([LINE, "📈 <b>التحليل الفني</b>", *ind_lines])
+    if market == "FUTURES" and _has_val(sig.get("leverage")) and _has_val(sig.get("entry_price")):
+        leverage = float(sig["leverage"])
+        entry, stop = float(sig["entry_price"]), float(sig["stop_loss"])
+        if leverage > 1:
+            move = 1.0 / leverage - 0.005
+            liq = entry * (1 + move) if is_short else entry * (1 - move)
+            danger = liq <= stop if is_short else liq >= stop
+            lines += [
+                "",
+                f"<b>3. محاكاة الرافعة {leverage:g}x (معزول):</b>",
+                f"• سعر التصفية التقريبي: <b>{_fmt_price(liq)}</b> ({_fmt_pct((liq / entry - 1) * 100)})",
+                "• ⚠️ التصفية قبل وقف الخسارة!" if danger else "• وقف الخسارة قبل التصفية",
+            ]
 
-    if market == "FUTURES":
-        fut_lines: list[str] = []
-        if _has_val(fut.get("funding_rate")) or _has_val(fut.get("mark_price")):
-            fut_lines.append(
-                f"• Funding: <code>{_fmt_pct(fut.get('funding_rate'), 4)}</code> | Mark: <code>{_fmt_num(fut.get('mark_price'))}</code>"
-            )
-        if _has_val(fut.get("open_interest")):
-            fut_lines.append(f"• OI: <code>{_esc(fut.get('open_interest'))}</code>")
-        if _has_val(fut.get("ls_ratio")) or _has_val(fut.get("taker_ratio")):
-            fut_lines.append(
-                f"• L/S: <code>{_esc(fut.get('ls_ratio', 'غير متاح'))}</code> | Taker: <code>{_esc(fut.get('taker_ratio', 'غير متاح'))}</code>"
-            )
-        if fut_lines:
-            lines.extend([LINE, "⚡ <b>بيانات Futures</b>", *fut_lines])
-
-    lines.append(LINE)
+    vol = ind.get("vol_vs_20ma_pct")
+    lines += [
+        "",
+        "<b>4. مستويات الشارت والمؤشرات:</b>",
+        f"• أقرب دعم: {_fmt_price(support)} | أقرب مقاومة: {_fmt_price(resistance)}",
+        f"• RSI (14): <b>{_fmt_num(ind.get('rsi14'), 2)}</b> | ADX: <b>{_fmt_num(ind.get('adx'), 2)}</b>",
+        f"• الحجم: <b>{_fmt_num(1 + float(vol) / 100, 2) + 'x' if _has_val(vol) else 'غير متاح'}</b> من المتوسط",
+        f"• EMA 20/50/200: <code>{_fmt_num(ind.get('ema20'))}</code> / <code>{_fmt_num(ind.get('ema50'))}</code> / <code>{_fmt_num(ind.get('ema200'))}</code>",
+    ]
+    if _has_val(ind.get("macd")):
+        lines.append(f"• MACD: {_esc(ind.get('macd'))}")
     if _has_val(sig.get("reason")):
-        lines.append(f"📝 <b>السبب:</b> {_esc(sig.get('reason'))}")
-    if _has_val(sig.get("score_breakdown")) and sig.get("score_breakdown") != sig.get("reason"):
-        lines.append(f"🧮 <b>التقييم:</b> {_esc(sig.get('score_breakdown'))}")
-    lines.extend(["", DISCLAIMER])
+        lines.append(f"• سبب الإشارة: {_esc(sig.get('reason'))}")
+
+    fut = _derivatives(symbol)
+    source = f" ({fut['source']})" if fut.get("source") else ""
+    lines += [
+        "",
+        f"<b>5. بيانات الفيوتشر{source}:</b>",
+        f"• التمويل: <b>{_fmt_pct(fut.get('funding'), 4)}</b> | العقود المفتوحة: <b>{_fmt_usd(fut.get('oi'))}</b>",
+        f"• الخوف والطمع: <b>{_esc(_fear_greed())}</b>",
+        "",
+        f"🔗 <a href=\"https://www.binance.com/en/trade/{symbol.removesuffix('USDT')}_USDT\">Binance</a>"
+        f" | <a href=\"https://www.coinglass.com/currencies/{symbol.removesuffix('USDT')}\">CoinGlass</a>",
+        DISCLAIMER,
+    ]
     return "\n".join(lines)
 
 
@@ -287,7 +392,7 @@ def send_telegram_message(text: str) -> bool:
             if exc.code == 400 and "parse_mode" in params:
                 # تنسيق مرفوض: أعد الإرسال كنص عادي
                 params.pop("parse_mode")
-                params["text"] = html.unescape(re.sub(r"</?(?:b|i|code)>", "", text))[:4096]
+                params["text"] = html.unescape(re.sub(r"<[^>]+>", "", text))[:4096]
                 wait = 0
             elif exc.code == 429:
                 try:
