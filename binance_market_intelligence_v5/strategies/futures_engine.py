@@ -4,18 +4,14 @@ from config import TF_TREND
 from data.spot_data import get_closed_klines
 from indicators.basic import ema
 
-# الأوزان والحدود: عدّلها بعد الـ Backtest وليس بالتخمين
-W_TREND = 40      # ترند 1H (شرط أساسي)
-W_HTF = 20        # ترند 4H (شرط أساسي)
-W_MOMENTUM = 15   # زخم RSI
-W_VOLUME = 15     # حجم أعلى من المتوسط
-W_PULLBACK = 10   # السعر قريب من EMA20 (ليس مطاردة)
-VOLUME_RATIO = 1.2
-MAX_EXTENSION_ATR = 2.5   # أبعد من هذا عن EMA20 = دخول متأخر، مرفوض
-MAX_RISK_PCT = 0.08       # وقف أبعد من 8% خطير مع الرافعة
-MIN_ATR_PCT = 0.0015      # تذبذب أقل من 0.15% = عملة شبه ثابتة
-MIN_ADX = 20              # أقل من هذا = سوق عرضي، مرفوض
+# استراتيجية التراجع مع الاتجاه (للتحليل والمتابعة الورقية فقط)
+# كل الشروط إلزامية. الأرقام نقاط بداية تحتاج Backtest
+MIN_ADX = 20
+MIN_ATR_PCT = 0.0015
+MAX_RISK_PCT = 0.08
 BTC_FILTER = True
+TP1_R = 2.0
+TP2_R = 3.0
 STABLE_BASES = {
     "USDC", "FDUSD", "TUSD", "USDP", "DAI", "XUSD", "EUR", "GBP", "AEUR", "EURI",
     "RLUSD", "USD1", "USDE", "PYUSD", "BFUSD", "USDD", "BUSD", "U",
@@ -79,17 +75,8 @@ def _adx(candles: list[dict], period: int = 14) -> float | None:
     return value
 
 
-def _trend(closes: list[float]) -> Optional[str]:
-    ema20, ema50 = ema(closes, 20)[-1], ema(closes, 50)[-1]
-    if closes[-1] > ema20 > ema50:
-        return "LONG"
-    if closes[-1] < ema20 < ema50:
-        return "SHORT"
-    return None
-
-
 def _px(value: float) -> float:
-    return float(f"{value:.8g}")  # يحافظ على دقة العملات الرخيصة
+    return float(f"{value:.8g}")
 
 
 def evaluate_futures_opportunity(
@@ -104,71 +91,79 @@ def evaluate_futures_opportunity(
     candles = get_closed_klines(symbol, interval=timeframe, limit=limit)
     if not candles or len(candles) < 200 or not candles[-1].get("close_time"):
         return None
-
-    closes = [float(c["close"]) for c in candles]
-    entry = closes[-1]
-    atr14 = _atr(candles)
-    direction = _trend(closes)
-    if entry <= 0 or atr14 <= 0 or not direction:
+    higher = get_closed_klines(symbol, interval=TF_TREND, limit=limit)
+    if not higher or len(higher) < 200:
         return None
-    if atr14 / entry < MIN_ATR_PCT:
+
+    # 1) الاتجاه من 4 ساعات
+    closes_4h = [float(c["close"]) for c in higher]
+    e20_4h, e50_4h = ema(closes_4h, 20)[-1], ema(closes_4h, 50)[-1]
+    e200_4h = ema(closes_4h, 200)[-1]
+    if closes_4h[-1] > e200_4h and e20_4h > e50_4h:
+        direction = "LONG"
+    elif closes_4h[-1] < e200_4h and e20_4h < e50_4h:
+        direction = "SHORT"
+    else:
         return None
     is_long = direction == "LONG"
-
+    sign = 1 if is_long else -1
     if BTC_FILTER and btc_bullish is not None and is_long != btc_bullish:
         return None
 
+    closes = [float(c["close"]) for c in candles]
+    last = candles[-1]
+    entry = closes[-1]
+    atr14 = _atr(candles)
+    if entry <= 0 or atr14 <= 0 or atr14 / entry < MIN_ATR_PCT:
+        return None
+    ema20, ema50 = ema(closes, 20), ema(closes, 50)
+
+    # 2) تراجع إلى منطقة EMA20-50 خلال آخر 3 شموع دون كسر واضح
+    touched = False
+    for i in range(-3, 0):
+        edge = float(candles[i]["low" if is_long else "high"])
+        near_20 = sign * (edge - ema20[i]) <= 0
+        held_50 = sign * (edge - ema50[i]) >= -0.5 * atr14
+        if near_20 and held_50:
+            touched = True
+    if not touched:
+        return None
+
+    # 3) قوة الاتجاه
     adx14 = _adx(candles)
     if adx14 is None or adx14 < MIN_ADX:
         return None
 
-    rsi14 = _rsi(closes)
-    if not (40 <= rsi14 <= 72 if is_long else 28 <= rsi14 <= 60):
+    # 4) شمعة تأكيد في جهة الصفقة بحجم أعلى من المتوسط
+    if sign * (entry - float(last["open"])) <= 0 or sign * (entry - ema20[-1]) <= 0:
+        return None
+    avg_volume = sum(float(c["volume"]) for c in candles[-21:-1]) / 20
+    vol_ratio = float(last["volume"]) / avg_volume if avg_volume > 0 else 0.0
+    if vol_ratio <= 1.0:
         return None
 
-    ema20 = ema(closes, 20)[-1]
-    extension = abs(entry - ema20) / atr14
-    if extension > MAX_EXTENSION_ATR:
-        return None
-
-    # فلتر الإطار الأعلى (يُجلب فقط للمرشحين)
-    higher = get_closed_klines(symbol, interval=TF_TREND, limit=limit)
-    if not higher or len(higher) < 60:
-        return None
-    if _trend([float(c["close"]) for c in higher]) != direction:
-        return None
-
-    score = W_TREND + W_HTF
-    reasons = [f"ترند {timeframe} و{TF_TREND} في نفس الاتجاه ({direction})"]
-
-    if (rsi14 >= 55) if is_long else (rsi14 <= 45):
-        score += W_MOMENTUM
-        reasons.append(f"زخم RSI ({rsi14:.1f})")
-
-    volumes = [float(c.get("volume") or 0.0) for c in candles[-21:]]
-    avg_volume = sum(volumes[:-1]) / 20
-    vol_ratio = volumes[-1] / avg_volume if avg_volume > 0 else 0.0
-    # الحجم يُحتسب فقط إذا كانت الشمعة في اتجاه الصفقة
-    candle_open = float(candles[-1]["open"])
-    same_side = entry > candle_open if is_long else entry < candle_open
-    if same_side and vol_ratio >= VOLUME_RATIO:
-        score += W_VOLUME
-        reasons.append(f"حجم داعم {vol_ratio:.1f}x من المتوسط")
-
-    if extension <= 1.0:
-        score += W_PULLBACK
-        reasons.append("دخول قريب من EMA20")
-
-    if score < min_score:
-        return None
-
-    risk = max(atr14 * 1.5, entry * 0.008)
+    # الوقف خلف آخر قاع (شراء) أو قمة (بيع)
+    if is_long:
+        swing = min(float(c["low"]) for c in candles[-10:])
+    else:
+        swing = max(float(c["high"]) for c in candles[-10:])
+    risk = max(sign * (entry - swing) + 0.2 * atr14, 0.8 * atr14)
     if risk / entry > MAX_RISK_PCT:
         return None
-    sign = 1 if is_long else -1
+
+    # 5) العائق التالي يبعد ضعف الوقف على الأقل
+    previous = candles[-60:-1]
+    if is_long:
+        barrier = max(float(c["high"]) for c in previous)
+    else:
+        barrier = min(float(c["low"]) for c in previous)
+    room = sign * (barrier - entry)
+    if 0 < room < TP1_R * risk:
+        return None
+
     stop_loss = entry - sign * risk
-    tp1 = entry + sign * risk * 1.5
-    tp2 = entry + sign * risk * 3.0
+    tp1 = entry + sign * risk * TP1_R
+    tp2 = entry + sign * risk * TP2_R
     if min(stop_loss, tp1, tp2) <= 0:
         return None
 
@@ -177,21 +172,28 @@ def evaluate_futures_opportunity(
         "market_type": "FUTURES",
         "direction": direction,
         "timeframe": timeframe,
-        "candle_close_time": int(candles[-1]["close_time"]),
-        "score": score,
+        "candle_close_time": int(last["close_time"]),
+        "score": 100,  # تعني اكتمال الشروط الخمسة وليست نسبة نجاح
         "entry_price": _px(entry),
         "stop_loss": _px(stop_loss),
         "tp1": _px(tp1),
         "tp2": _px(tp2),
-        "rr_tp1": 1.5,
-        "reasons": reasons,
+        "rr_tp1": TP1_R,
+        "leverage": 2.0,
+        "reasons": [
+            f"اتجاه 4H مع {direction}",
+            "تراجع إلى EMA20-50 على 1H",
+            f"ADX {adx14:.1f}",
+            f"شمعة تأكيد بحجم {vol_ratio:.2f}x",
+            f"مساحة للهدف لا تقل عن {TP1_R:.0f}R",
+        ],
         "indicators": {
-            "ema20": ema20,
-            "ema50": ema(closes, 50)[-1],
+            "ema20": ema20[-1],
+            "ema50": ema50[-1],
             "ema200": ema(closes, 200)[-1],
-            "rsi14": rsi14,
+            "rsi14": _rsi(closes),
             "adx": adx14,
-            "vol_vs_20ma_pct": (vol_ratio - 1) * 100 if avg_volume > 0 else None,
+            "vol_vs_20ma_pct": (vol_ratio - 1) * 100,
         },
         "status": "OPEN",
     }
