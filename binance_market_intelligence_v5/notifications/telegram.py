@@ -3,6 +3,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import time
 import urllib.error
 import urllib.parse
@@ -346,6 +347,42 @@ def format_expired(trade: dict[str, Any]) -> str:
     )
 
 
+def _breakdown(date: str) -> list:
+    """تفصيل الصفقات المغلقة حسب السوق والاتجاه والتقييم. أي خطأ لا يمنع التقرير."""
+    try:
+        from config import DB_PATH
+
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            rows = conn.execute(
+                "SELECT market_type, direction, score, r_multiple, closed_at "
+                "FROM paper_trades WHERE status LIKE 'CLOSED_%'"
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception as exc:
+        print(f"Breakdown error: {type(exc).__name__}")
+        return []
+
+    def block(title: str, data: list) -> list:
+        groups: dict = {}
+        for market, direction, score, r, _ in data:
+            value = float(r or 0.0)
+            for key in (f"{market} {direction}", f"{market} تقييم {score}"):
+                groups.setdefault(key, []).append(value)
+        out = ["", f"<b>{title}</b>"]
+        for key in sorted(groups):
+            values = groups[key]
+            wins = sum(1 for v in values if v > 0.05)
+            out.append(
+                f"• {_esc(key)}: {len(values)} صفقة | رابحة {wins * 100 / len(values):.0f}% | <code>{_fmt_r(sum(values))}</code>"
+            )
+        return out if data else []
+
+    today = [row for row in rows if str(row[4]).startswith(date)]
+    return block("تفصيل اليوم:", today) + block("التفصيل التراكمي (كل المغلقة):", rows)
+
+
 def format_daily_report(stats: dict[str, Any]) -> str:
     return "\n".join(
         [
@@ -358,6 +395,7 @@ def format_daily_report(stats: dict[str, Any]) -> str:
             f"• Spot vs Futures: <code>{_fmt_r(stats.get('spot_r'))}</code> vs <code>{_fmt_r(stats.get('futures_r'))}</code>",
             f"• الأفضل: <code>{_esc(stats.get('best_symbol', 'غير متاح'))}</code> | الأسوأ: <code>{_esc(stats.get('worst_symbol', 'غير متاح'))}</code>",
             f"• ملغاة/منتهية: <code>{stats.get('cancelled_or_expired', 0)}</code>",
+            *_breakdown(str(stats.get("date", ""))),
             "",
             DISCLAIMER,
         ]
