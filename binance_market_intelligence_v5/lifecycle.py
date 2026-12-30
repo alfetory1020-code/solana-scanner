@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
+import logging
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
+from data.spot_data import get_closed_klines
 from database.storage import Storage
 from notifications.telegram import (
     format_daily_report,
@@ -14,10 +17,140 @@ from notifications.telegram import (
     format_tp2_hit,
 )
 
+log = logging.getLogger("scanner")
+
 # إدارة الصفقة: نسبة الإغلاق عند TP1، ونقل الوقف لسعر الدخول بعده.
 # للرجوع للسلوك القديم: TP1_CLOSE_FRACTION = 0.0 و MOVE_SL_TO_BREAKEVEN = False
 TP1_CLOSE_FRACTION = 0.5
 MOVE_SL_TO_BREAKEVEN = True
+
+# محاكاة الخروج: تقرير فقط، لا تغيّر الإشارات ولا الصفقات الورقية
+SIM_HOURS = 48             # كل القواعد تُغلق بعد هذه المدة
+SIM_SLIPPAGE_PCT = 0.1     # انزلاق تقديري يضاف إلى الرسوم
+SIM_MAX_PER_RUN = 30
+# (المفتاح، الاسم، نسبة البيع عند TP1، نقل الوقف للدخول بعده، مدة الإغلاق، دخول متأخر)
+SIM_RULES = (
+    ("current", "الحالية (نصف TP1 ثم تعادل)", 0.5, True, 48, False),
+    ("all_tp1", "بيع الكل عند TP1", 1.0, False, 48, False),
+    ("all_tp2", "الكل إلى TP2", 0.0, False, 48, False),
+    ("no_be", "نصف TP1 دون نقل الوقف", 0.5, False, 48, False),
+    ("day", "الحالية مع إغلاق بعد 24س", 0.5, True, 24, False),
+    ("late", "الحالية بسعر وصول التنبيه", 0.5, True, 48, True),
+)
+
+
+def _sim_exit(trade, candles, entry, fraction, breakeven):
+    """صافي النتيجة بوحدة R. عند لمس الوقف والهدف في شمعة واحدة نفترض الوقف أولاً."""
+    is_short = str(trade["direction"]).upper() == "SHORT"
+    sign = -1 if is_short else 1
+    stop, tp1, tp2 = float(trade["stop_loss"]), float(trade["tp1"]), float(trade["tp2"])
+    risk = abs(float(trade["entry_price"]) - stop)
+
+    def move(price):
+        return sign * (price - entry)
+
+    left, gained = 1.0, 0.0
+    for c in candles:
+        adverse = c["high"] if is_short else c["low"]
+        favour = c["low"] if is_short else c["high"]
+        if sign * (adverse - stop) <= 0:
+            # فتحت الشمعة خلف الوقف: الخروج بسعر الفتح
+            price = c["open"] if sign * (c["open"] - stop) < 0 else stop
+            gained += left * move(price)
+            left = 0.0
+            break
+        if sign * (favour - tp2) >= 0:
+            first = fraction if left == 1.0 else 0.0
+            gained += first * move(tp1) + (left - first) * move(tp2)
+            left = 0.0
+            break
+        if fraction > 0 and left == 1.0 and sign * (favour - tp1) >= 0:
+            gained += fraction * move(tp1)
+            left = 1.0 - fraction
+            if breakeven:
+                stop = entry
+            if left <= 0:
+                break
+    if left > 0:
+        gained += left * move(candles[-1]["close"])
+    cost = entry * (float(trade.get("fee_rate") or 0.0005) * 2 + SIM_SLIPPAGE_PCT / 100)
+    return (gained - cost) / risk
+
+
+def _simulate_trade(trade, klines):
+    """None إذا لم تتوفر شموع تغطي الفترة من بدايتها."""
+    signal_ts = int(trade["candle_close_time"])
+    entry = float(trade["entry_price"])
+    risk = abs(entry - float(trade["stop_loss"]))
+    if not klines or risk <= 0 or klines[0]["open_time"] / 1000 > signal_ts + 3600:
+        return None
+    seen_ts = datetime.strptime(trade["discovered_at"], "%Y-%m-%d %H:%M:%S UTC")
+    seen_ts = seen_ts.replace(tzinfo=timezone.utc).timestamp()
+    out = {"delay_min": round((seen_ts - signal_ts) / 60)}
+    for key, _, fraction, breakeven, hours, late in SIM_RULES:
+        start = seen_ts if late else signal_ts
+        window = [c for c in klines
+                  if c["open_time"] / 1000 >= start and c["open_time"] / 1000 < signal_ts + hours * 3600]
+        if not window:
+            continue
+        price = window[0]["open"] if late else entry
+        if late:
+            low, high = sorted((float(trade["stop_loss"]), float(trade["tp1"])))
+            if not low < price < high:
+                continue  # فات الدخول: السعر تجاوز الوقف أو الهدف
+        out[key] = _sim_exit(trade, window, price, fraction, breakeven)
+    window = [c for c in klines if signal_ts <= c["open_time"] / 1000 < signal_ts + SIM_HOURS * 3600]
+    if not window:
+        return None
+    highest = max(c["high"] for c in window) - entry
+    lowest = entry - min(c["low"] for c in window)
+    short = str(trade["direction"]).upper() == "SHORT"
+    out["best_r"] = (lowest if short else highest) / risk
+    out["worst_r"] = (highest if short else lowest) / risk
+    return out
+
+
+def build_simulation_report(storage) -> Optional[str]:
+    conn = storage.conn
+    conn.execute("CREATE TABLE IF NOT EXISTS sim_results (trade_uid TEXT PRIMARY KEY, data TEXT NOT NULL)")
+    cutoff = int(datetime.now(timezone.utc).timestamp()) - SIM_HOURS * 3600 - 900
+    pending = conn.execute(
+        """SELECT * FROM paper_trades WHERE candle_close_time <= ?
+           AND trade_uid NOT IN (SELECT trade_uid FROM sim_results)
+           ORDER BY candle_close_time DESC LIMIT ?""",
+        (cutoff, SIM_MAX_PER_RUN),
+    ).fetchall()
+    for row in pending:
+        result = _simulate_trade(dict(row), get_closed_klines(row["symbol"], interval="15m", limit=1000))
+        if result:
+            conn.execute("INSERT INTO sim_results VALUES (?, ?)", (row["trade_uid"], json.dumps(result)))
+    conn.commit()
+
+    rows = conn.execute(
+        """SELECT p.market_type AS market, s.data AS data FROM sim_results s
+           JOIN paper_trades p ON p.trade_uid = s.trade_uid"""
+    ).fetchall()
+    if not rows:
+        return None
+    lines = [f"🧪 <b>محاكاة الخروج</b> (صافي، بوحدة R، حتى {SIM_HOURS} ساعة)"]
+    for market in ("SPOT", "FUTURES"):
+        data = [json.loads(r["data"]) for r in rows if r["market"] == market]
+        if not data:
+            continue
+        n = len(data)
+        lines.append(f"\n<b>{market}</b> — {n} إشارة")
+        for key, label, *_ in SIM_RULES:
+            values = [d[key] for d in data if key in d]
+            if values:
+                win = sum(1 for v in values if v > 0) * 100 / len(values)
+                lines.append(f"• {label}: <code>{sum(values) / len(values):+.2f}R</code> | رابحة {win:.0f}% ({len(values)})")
+        lines.append(
+            f"أقصى صعود/هبوط (متوسط): <code>{sum(d['best_r'] for d in data) / n:.1f}R</code> / "
+            f"<code>{sum(d['worst_r'] for d in data) / n:.1f}R</code>"
+        )
+        lines.append(f"تأخر التنبيه: <code>{sum(d['delay_min'] for d in data) / n:.0f}</code> دقيقة")
+    lines.append("\n⚠️ <i>تمويل Futures غير محسوب. قبل 50 إشارة لكل سوق لا تعتمد على الأرقام.</i>")
+    return "\n".join(lines)
 
 
 def _calc_pnl_pct(direction: str, entry: float, exit_p: float) -> float:
@@ -242,5 +375,11 @@ class LifecycleEngine:
 
         if self.send_message(format_daily_report(stats)):
             self.storage.mark_daily_report_sent(date_str)
+            try:
+                sim_text = build_simulation_report(self.storage)
+                if sim_text:
+                    self.send_message(sim_text)
+            except Exception:
+                log.exception("تعذرت محاكاة الخروج")
             return True
         return False
