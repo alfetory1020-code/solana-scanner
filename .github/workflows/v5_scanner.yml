@@ -44,5 +44,6 @@ jobs:
           git add binance_market_intelligence_v5/scanner_state.json || true
           if ! git diff --staged --quiet; then
             git commit -m "chore: update v5 sqlite state"
+            git pull --rebase
             git push
           fi
