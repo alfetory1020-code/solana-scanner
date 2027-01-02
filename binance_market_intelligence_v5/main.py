@@ -14,6 +14,7 @@ if str(BASE_DIR) not in sys.path:
 from config import DB_PATH, TF_TREND
 from data.spot_data import get_closed_klines, get_top_usdt_pairs
 from database.storage import Storage
+import paper_account
 from indicators.basic import ema
 from lifecycle import LifecycleEngine
 from notifications.telegram import send_telegram_message
@@ -24,6 +25,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("scanner")
 
 STABLE_BASES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "XUSD", "EUR", "GBP", "AEUR", "EURI"}
+EXCLUDED_SYMBOLS = {"NVDABUSDT"}  # أسهم مرمّزة: سلوكها يختلف عن العملات
 TRACKED_STATUSES = ("WATCHING", "CONFIRMED", "ACTIVE", "TP1_HIT")
 STATE_PATH = BASE_DIR / "scanner_state.json"  # آخر شمعة تمت معالجتها لكل صفقة
 CATCHUP_LIMIT = 200
@@ -258,6 +260,8 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
     # متابعة الصفقات المفتوحة أولًا: أهم من البحث عن فرص جديدة
     tracked_count, errors = _track_trades(storage, engine, state)
     _save_state(state)
+    notify = lambda t: _send_or_queue(storage, t)
+    paper_account.settle(storage, notify)
 
     btc_bullish = is_btc_bullish()
     symbols = _get_symbols(top_n)
@@ -267,7 +271,7 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
     signals: list[dict[str, Any]] = []
     spot_hits = fut_hits = 0
     for symbol in symbols:
-        if symbol == "BTCUSDT" or _is_stable_symbol(symbol):
+        if symbol == "BTCUSDT" or symbol in EXCLUDED_SYMBOLS or _is_stable_symbol(symbol):
             continue
         # كل محرك معزول: فشل أحدهما لا يلغي الآخر
         for market in ("SPOT", "FUTURES"):
@@ -312,6 +316,7 @@ def run_scanner(top_n: int = 30, max_alerts: int = 5) -> None:
             else:
                 registered_count += 1
                 state[uid] = payload["candle_close_time"]
+                paper_account.open_trade(storage, payload, notify)
         except Exception:
             errors += 1
             log.exception("خطأ في تسجيل %s", uid)
