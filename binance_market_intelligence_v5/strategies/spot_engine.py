@@ -34,7 +34,7 @@ def _macd_rising(closes: list[float]) -> bool:
 
 
 def _adx(candles: list[dict], period: int = 14) -> float | None:
-    """ADX بطريقة Wilder (للعرض فقط، لا يدخل في النقاط)."""
+    """ADX بطريقة Wilder (يدخل في النقاط)."""
     if len(candles) < period * 2 + 1:
         return None
     trs, plus, minus = [], [], []
@@ -130,9 +130,8 @@ def evaluate_spot_opportunity(symbol: str, btc_bullish: bool = True) -> dict | N
     if 35 <= rsi_1h <= 65:
         add("rsi", f"RSI صحي ({rsi_1h:.1f})")
 
-    spread = (ema20_1h[-1] - ema50_1h[-1]) / last_close
-    if spread >= 0.008:
-        add("adx", "قوة اتجاه مقبولة (تباعد المتوسطات)")
+    if adx_1h >= 20:
+        add("adx", f"قوة اتجاه مقبولة (ADX {adx_1h:.1f})")
 
     green = last_close > float(last_candle["open"])
     if green and vol_ratio is not None and vol_ratio >= 1.2:
